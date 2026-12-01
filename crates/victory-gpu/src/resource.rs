@@ -2076,6 +2076,31 @@ pub(crate) fn room_terms(memory: Option<[u64; 4]>) -> Option<[u64; 6]> {
     )
 }
 
+/// Lightweight memory snapshot next to the DLSS rate counters, including the
+/// driver budget and the texture queue's effective limit.
+#[cfg(windows)]
+pub(crate) fn log_streamline_memory() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(host) = crate::host::host() else { return };
+    let Some([own, shared]) = host.video_memory_groups() else { return };
+    let [local_budget, local_used, ..] = own;
+    let [nonlocal_budget, nonlocal_used, ..] = shared;
+    let textures = KINDS[1].load(Relaxed);
+    tracing::info!(
+        local_budget_mib = local_budget >> 20,
+        local_use_mib = local_used >> 20,
+        nonlocal_budget_mib = nonlocal_budget >> 20,
+        nonlocal_use_mib = nonlocal_used >> 20,
+        texture_queue_line_mib = room_line(crate::host::vram_budget_cap().map_or(local_budget, |cap| cap.min(local_budget))) >> 20,
+        game_filled_textures_mib = (textures + crate::tiles::given_total()) >> 20,
+        render_targets_and_twins_mib = HOST_TEXTURES[1].load(Relaxed).saturating_sub(textures) >> 20,
+        texture_staging_mib = crate::texture::live_staging_bytes() >> 20,
+        buffer_mirror_span_mib = crate::shadow::live_span_bytes() >> 20,
+        host_headroom_mib = ?crate::residency::headroom().map(|bytes| bytes >> 20),
+        "DLSS memory snapshot (accounting groups may overlap)"
+    );
+}
+
 /// [`room`] as it was at most a tenth of a second ago, for a question
 /// asked of many textures a frame ([`room`] asks the system each time).
 #[cfg(windows)]

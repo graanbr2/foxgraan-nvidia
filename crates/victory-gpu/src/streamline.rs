@@ -427,6 +427,11 @@ static FORWARDED: AtomicU64 = AtomicU64::new(0);
 static FG_ON: AtomicU64 = AtomicU64::new(0);
 static FG_OFF: AtomicU64 = AtomicU64::new(0);
 static FG_SHOWN: AtomicU64 = AtomicU64::new(0);
+static SR_VRAM_FAILURES: AtomicU64 = AtomicU64::new(0);
+static SR_VRAM_FAILURES_TOTAL: AtomicU64 = AtomicU64::new(0);
+static FG_VRAM_FAILURES: AtomicU64 = AtomicU64::new(0);
+const OUT_OF_VIDEO_MEMORY: i32 = 39;
+
 static EVALUATED_ALL: AtomicU64 = AtomicU64::new(0);
 static FG_STATUS: AtomicU32 = AtomicU32::new(0);
 /// Presents with frame generation on, and frames it showed, in all.
@@ -606,7 +611,8 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     let text = unsafe { CStr::from_ptr(message) }.to_string_lossy();
     let text = text.trim_end();
     // (Every plugin in the folder that was not asked for says so.)
-    let noise = text.contains("since it is was not requested by the host");
+    let noise = text.contains("since it is was not requested by the host")
+        || text.contains("Exceeded VRAM budget"); // Counted by the feature calls below.
     match kind {
         abi::LOG_ERROR => tracing::error!(target: "streamline", "{text}"),
         abi::LOG_WARN if !noise => tracing::warn!(target: "streamline", "{text}"),
@@ -720,12 +726,13 @@ pub fn serving() -> bool {
     PLAN.get().is_some_and(|p| p.dlss || p.framegen) || fsr::noting()
 }
 
-/// Whether DLSS is to take the title's upscale dispatches (`VICTORY_DLSS=1`
-/// and Streamline loaded).
+/// Whether the loaded Streamline plan includes DLSS Frame Generation.
 pub(crate) fn framegen_requested() -> bool {
     PLAN.get().is_some_and(|plan| plan.framegen)
 }
 
+/// Whether DLSS is to take the title's upscale dispatches (`VICTORY_DLSS=1`
+/// and Streamline loaded).
 pub fn upscaling() -> bool {
     PLAN.get().is_some_and(|p| p.dlss)
 }
@@ -1141,7 +1148,11 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
         textures[i] = Some((texture, legal));
     }
     let recorded = match record(host.list.as_raw(), &textures, &camera, up.pre_exposure, id) {
-        Ok(recorded) => recorded,
+        Ok(Some(recorded)) => recorded,
+        Ok(None) => {
+            FAILED.fetch_add(1, Relaxed);
+            return false;
+        }
         Err(why) => return fail(&why),
     };
     crate::external::output_written(up.resources[OUTPUT].0);
@@ -1200,9 +1211,9 @@ struct Recorded {
 
 /// The DLSS evaluation of `textures` recorded into the open command list
 /// `list`: the mode whose render size holds the title's, the options, the
-/// frame's constants (frame `id` of the upscaling's viewport), the textures
-/// as local tags. The textures are left in the states given.
-fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exposure: f32, id: u64) -> Result<Recorded, String> {
+/// frame's constants, and the textures as local tags. An out-of-VRAM attempt
+/// is counted separately and returns `Ok(None)`.
+fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exposure: f32, id: u64) -> Result<Option<Recorded>, String> {
     let (Some(plan), Some(sl), Some(functions)) = (PLAN.get(), SL.get(), FUNCTIONS.get()) else {
         return Err("Streamline is not ready".into());
     };
@@ -1291,12 +1302,20 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     // SAFETY: an open command list; inputs that live through the call.
     let code = unsafe { (sl.evaluate_feature)(abi::FEATURE_DLSS, token, inputs.as_ptr(), inputs.len() as u32, list) };
     if code != 0 {
+        if code == OUT_OF_VIDEO_MEMORY {
+            SR_VRAM_FAILURES.fetch_add(1, Relaxed);
+            if SR_VRAM_FAILURES_TOTAL.fetch_add(1, Relaxed) == 0 {
+                tracing::warn!(id, code, "DLSS SR ran out of VRAM; its output was not updated");
+            }
+            // The rate meter reports the count instead of repeating identical warnings per frame.
+            return Ok(None);
+        }
         return Err(format!("slEvaluateFeature: {} ({code})", abi::result_name(code)));
     }
     if let Some(began) = began {
         spent(T_UPSCALE, began);
     }
-    Ok(Recorded { mode, optimal: optimal_of_mode(mode), changed, jitter: constants.jitter_offset, mvec_scale: constants.mvec_scale })
+    Ok(Some(Recorded { mode, optimal: optimal_of_mode(mode), changed, jitter: constants.jitter_offset, mvec_scale: constants.mvec_scale }))
 }
 
 /// The title's FidelityFX upscaler `context` is destroyed: what DLSS made
@@ -1697,7 +1716,11 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         options.on_error_callback = Some(present_error);
         // SAFETY: filled options for viewport 0, on the presenting thread.
         let code = unsafe { set_options(&viewport, &options) };
-        tracing::info!(frame, on, raise, code, result = abi::result_name(code), "DLSS Frame Generation switched");
+        if code == OUT_OF_VIDEO_MEMORY {
+            FG_VRAM_FAILURES.fetch_add(1, Relaxed);
+        } else {
+            tracing::info!(frame, on, raise, code, result = abi::result_name(code), "DLSS Frame Generation switched");
+        }
         if code == 0 {
             calls.framegen_on = on;
         }
@@ -2103,6 +2126,17 @@ pub(crate) fn line(frames: f64) {
             forwarded as f64 / frames,
             EVALUATED_ALL.load(Relaxed)
         );
+    }
+    let sr_vram_errors = SR_VRAM_FAILURES.swap(0, Relaxed);
+    let fg_vram_errors = FG_VRAM_FAILURES.swap(0, Relaxed);
+    if sr_vram_errors + fg_vram_errors > 0 {
+        tracing::warn!(sr_vram_errors, fg_vram_errors, "Streamline VRAM failures since the previous frame sample");
+    }
+    if plan.dlss {
+        static LINES: AtomicU32 = AtomicU32::new(0);
+        if LINES.fetch_add(1, Relaxed).is_multiple_of(5) {
+            crate::resource::log_streamline_memory();
+        }
     }
     if plan.framegen {
         let (missed, all) = (TITLE_MARKERS_MISSED.swap(0, Relaxed), TITLE_MARKERS_ALL.swap(0, Relaxed));
