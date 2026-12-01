@@ -2002,13 +2002,17 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
             // SAFETY: a plain query.
             let removed = unsafe { device.GetDeviceRemovedReason() };
             match (recorded, removed) {
-                (Ok(r), Ok(())) if round == 0 => lines.push(format!(
+                (Ok(Some(r)), Ok(())) if round == 0 => lines.push(format!(
                     "DLSS ran on the GPU: {render:?} -> {output:?} as {} (optimal {:?}); render sizes for {output:?}: {}",
                     plan::sl_mode_name(r.mode),
                     r.optimal,
                     sizes()
                 )),
-                (Ok(_), Ok(())) => {}
+                (Ok(Some(_)), Ok(())) => {}
+                (Ok(None), Ok(())) => {
+                    lines.push("DLSS did not run: out of VRAM (39)".into());
+                    return lines;
+                }
                 (Err(why), _) => {
                     lines.push(format!("DLSS did not run: {why}"));
                     return lines;
