@@ -459,7 +459,7 @@ fn sweep() {
     crate::book::check();
     crate::residency::refresh();
     if crate::residency::pressured() {
-        trim_spare_chunks();
+        trim_spare_chunks(crate::residency::scratch_pressure_limit());
     }
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::pipeline::trim_library();
@@ -2414,15 +2414,22 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     drop(freed);
 }
 
-/// Drops spare scratch chunks kept idle when host memory is pressured.
-fn trim_spare_chunks() {
+/// Drops unused scratch chunks above the pressure limit. The remaining
+/// small working set can be reused by the next frame.
+fn trim_spare_chunks(limit: u64) {
     let freed: Vec<(Chunk, u64)> = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        if spare.kept.is_empty() {
+        if spare.bytes <= limit {
             return;
         }
-        spare.bytes = 0;
-        std::mem::take(&mut spare.kept)
+        let mut bytes = spare.bytes;
+        let cut = spare.kept.iter().position(|(_, size)| {
+            bytes -= *size;
+            bytes <= limit
+        });
+        spare.bytes = bytes;
+        let count = cut.map_or(spare.kept.len(), |i| i + 1);
+        spare.kept.drain(..count).collect()
     };
     let count = freed.len() as u64;
     let bytes: u64 = freed.iter().map(|(_, s)| *s).sum();

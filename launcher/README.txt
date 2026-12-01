@@ -1,5 +1,5 @@
-Foxgraan-NVIDIA (experimental build)
-===================================
+Foxgraan-NVIDIA (experimental memory residency build)
+====================================================
 
 This build is based on Foxhound v0.8.2. Close the original Foxhound before
 the first run so its saves and pipeline book are settled.
@@ -83,10 +83,16 @@ Further switches One NAME=value a line; see the repository's README.
 RTX 5070 comparison
 -------------------
 Series X 1440p, DLSS Balanced, FG 2x, title's 30 FPS cap and Full logging.
-The launcher disables the card keep-awake work for DLSS Frame Generation.
-After a run with the same settings and warmed cache, test one change at a
-time in Further switches. Use the same route for 15–20 minutes.
+Keep VICTORY_FG_HEADROOM_MB=1280 and Normal priority. Reuse the same cache
+and run the same route for at least 30 minutes after initial loading.
+The new shared texture policy is on by default. It checks Windows commit
+before allocating new shared texture storage and retires cold copies under
+pressure. The log separates private commit, RAM usage and shared textures.
 
+Optional comparisons in Further switches, one per run:
+
+- VICTORY_SHARED_TEXTURE_PRESSURE=0: use the earlier admission and pressure
+  budgets for comparison.
 - VICTORY_FG_HEADROOM_MB=1280: reserve room for DLSS by admitting fewer
   textures near the Windows GPU budget. Compare FG interruptions and texture
   arrival.

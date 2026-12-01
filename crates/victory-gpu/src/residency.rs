@@ -1,5 +1,5 @@
 ﻿//! Host-memory admission for speculative texture work and reusable upload storage.
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
@@ -19,6 +19,84 @@ fn memory_status() -> Option<MEMORYSTATUSEX> {
 static NEXT_COMMIT_SAMPLE: AtomicU64 = AtomicU64::new(0);
 static AVAILABLE_COMMIT: AtomicU64 = AtomicU64::new(u64::MAX);
 static RETRY_UPLOAD_AT: AtomicU64 = AtomicU64::new(0);
+
+/// Growth of shared texture storage (existing arena pieces do not charge this).
+/// Account for allocations admitted between two OS samples, including concurrent
+/// requests from different translation threads.
+struct SharedGrowth {
+    refresh_at: u64,
+    available: u64,
+}
+
+impl SharedGrowth {
+    fn admit(&mut self, bytes: u64, required: bool) -> bool {
+        let reserve = if required { 256 * MIB } else { GIB };
+        if bytes == 0 || bytes > self.available.saturating_sub(reserve) {
+            return false;
+        }
+        self.available -= bytes;
+        true
+    }
+}
+
+static SHARED_GROWTH: Mutex<SharedGrowth> = Mutex::new(SharedGrowth { refresh_at: 0, available: 0 });
+static SHARED_DEFERRED: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn shared_texture_policy() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHARED_TEXTURE_PRESSURE").is_none_or(|v| v != "0"))
+}
+
+pub(crate) fn admit_shared_growth(bytes: u64, required: bool) -> bool {
+    if !shared_texture_policy() {
+        return true;
+    }
+    let now = crate::host::coarse_ms();
+    if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) {
+        return false;
+    }
+    let mut growth = SHARED_GROWTH.lock().unwrap_or_else(|e| e.into_inner());
+    if now >= growth.refresh_at {
+        if let Some(status) = memory_status() {
+            growth.available = status.ullAvailPageFile;
+        }
+        growth.refresh_at = now.saturating_add(32);
+    }
+    growth.admit(bytes, required)
+}
+
+pub(crate) fn note_shared_deferred() {
+    SHARED_DEFERRED.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn shared_deferred() -> u64 {
+    SHARED_DEFERRED.load(Ordering::Relaxed)
+}
+
+pub(crate) struct MemorySample {
+    pub(crate) physical_free: u64,
+    pub(crate) commit_available: u64,
+    pub(crate) private_commit: Option<u64>,
+    pub(crate) working_set: Option<u64>,
+}
+
+/// A slow-path sample for the periodic log, independent of texture admission.
+pub(crate) fn memory_sample() -> Option<MemorySample> {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let status = memory_status()?;
+    let mut process = PROCESS_MEMORY_COUNTERS_EX::default();
+    process.cb = std::mem::size_of_val(&process) as u32;
+    // SAFETY: our process; cb is the size of the extended counters whose
+    // initial fields have the same layout as PROCESS_MEMORY_COUNTERS.
+    let read = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut process).cast(), process.cb) } != 0;
+    Some(MemorySample {
+        physical_free: status.ullAvailPhys,
+        commit_available: status.ullAvailPageFile,
+        private_commit: read.then_some(process.PrivateUsage as u64),
+        working_set: read.then_some(process.WorkingSetSize as u64),
+    })
+}
 
 pub(crate) fn allocation_error(error: &windows::core::Error) {
     if error.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
@@ -161,6 +239,20 @@ pub(crate) fn critical_commit() -> bool {
     now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) || sample_commit(now) < 1536 * MIB
 }
 
+/// Keep a small hot pool through ordinary pressure. Under a real allocation
+/// failure, or with under 512 MiB left, favor returning every unused chunk.
+pub(crate) fn scratch_pressure_limit() -> u64 {
+    let now = crate::host::coarse_ms();
+    if !shared_texture_policy() || now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) {
+        return 0;
+    }
+    match sample_commit(now) / MIB {
+        0..512 => 0,
+        512..1536 => 32 * MIB,
+        _ => 64 * MIB,
+    }
+}
+
 /// A soft per-frame admission limit. A single texture can cross it. The
 /// queue retains unserved slots so they can be retried on later frames.
 pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited: bool, staging: u64) -> u64 {
@@ -176,6 +268,20 @@ pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_growth_accounts_for_admitted_bytes_and_preserves_bakes() {
+        let mut growth = SharedGrowth { refresh_at: 0, available: 1056 * MIB };
+        assert!(growth.admit(16 * MIB, false));
+        assert!(growth.admit(16 * MIB, false));
+        assert!(!growth.admit(1, false));
+        assert!(!growth.admit(769 * MIB, true));
+        assert!(growth.admit(768 * MIB, true));
+        assert!(!growth.admit(1, true));
+        assert!(!growth.admit(u64::MAX, true));
+        assert!(!growth.admit(0, true));
+        assert_eq!(growth.available, 256 * MIB);
+    }
 
     #[test]
     fn bake_and_lookahead_leave_room_for_live_game_allocations() {

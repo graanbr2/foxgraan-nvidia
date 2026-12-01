@@ -16,6 +16,16 @@ key, and whether the result was ready.
 
 DLSS Frame Generation uses `VICTORY_CARD_AWAKE=0` in this launcher. On the
 RTX 5070 test this removed the sustained 14 rendered FPS plateau with FG 2x.
+
+The shared texture allocator reuses existing heaps before checking Windows
+commit for new storage. Deferrals stay queued for retry, with a lower reserve
+for material bakes. The sweep retires cold copies under commit pressure only
+when no list or descriptor still holds them. With DLSS Frame Generation near
+the local limit, empty local texture heaps can return their memory. The log
+includes private commit, working set, live shared textures and deferred or
+retired texture copies. `VICTORY_SHARED_TEXTURE_PRESSURE=0` restores the earlier
+admission and pressure budgets for comparison.
+
 For a comparison, add one line to **Further switches** and restart:
 
 - `VICTORY_FG_HEADROOM_MB=1280` sets a trial texture admission margin for
@@ -28,11 +38,11 @@ For a comparison, add one line to **Further switches** and restart:
   frame. The extended budget for lighting and other screen passes still
   applies. Look for missing geometry or effects while comparing long frames.
 
-For the RTX 5070 comparison, use Series X 1440p, DLSS Balanced, FG 2x and the
-title's 30 FPS cap. Run the same route with Full logging for 15–20 minutes.
-Test `VICTORY_FG_HEADROOM_MB=1280` first after a run with the same settings
-and warmed cache. Compare the frame-time samples, Streamline VRAM errors and
-texture quality. Record the morning indoor scene for the visual comparison.
+For the RTX 5070 comparison, reuse the same folder and cache. Use Series X
+1440p, DLSS Balanced, FG 2x, the title's 30 FPS cap, Normal priority, Full
+logging and `VICTORY_FG_HEADROOM_MB=1280`. Run the same route for at least
+30 minutes past initial loading. Compare Streamline error 39, host commit,
+shared texture residency, frame times and missing textures.
 
 A fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer that runs an Xbox Series title
 natively on Windows from files **you** supply. foxhound is tuned for **NVIDIA RTX** GPUs: DLSS Super Resolution and

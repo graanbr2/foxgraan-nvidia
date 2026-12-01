@@ -80,7 +80,10 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     // A full pool can become idle while another subsystem needs the VRAM.
     // A busy allocator observes the new limit on its next allocation or tick.
     if let Ok(mut pool) = TEXTURES.try_lock() {
-        pool.reclaim(tick, limit, true);
+        let fg_tight = crate::residency::shared_texture_policy()
+            && crate::streamline::framegen_requested()
+            && memory.is_some_and(|[budget, used, ..]| budget != 0 && budget.saturating_sub(used) < (256 << 20));
+        pool.reclaim(tick, if fg_tight { 0 } else { limit }, true);
     }
     if let Ok(mut pool) = STAGING.try_lock() {
         let staging_limit = if crate::residency::critical_commit() {
@@ -914,7 +917,9 @@ unsafe fn texture_in_with(
         if !grow {
             return None;
         }
-        if pc && crate::residency::upload_refused() {
+        if pc && (crate::residency::upload_refused()
+            || !crate::residency::admit_shared_growth(block_size, crate::resource::pc_texture_required()))
+        {
             return None;
         }
         let desc = D3D12_HEAP_DESC {
@@ -932,6 +937,7 @@ unsafe fn texture_in_with(
         if let Some(h) = &heap
             && let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device))
         {
+            crate::residency::allocation_error(&e);
             tracing::warn!(error = %e, pc, "a block of texture memory is not resident");
             return None;
         }
@@ -941,6 +947,9 @@ unsafe fn texture_in_with(
     // SAFETY: the piece is no one else's; the heap lives while a piece of
     // it is taken.
     let result = unsafe { device.CreatePlacedResource(&heap, piece.start, &d, state, None, &mut made) };
+    if let Err(error) = &result {
+        crate::residency::allocation_error(error);
+    }
     match (result, made) {
         (Ok(()), Some(made)) => {
             if !pc {

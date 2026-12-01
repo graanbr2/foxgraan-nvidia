@@ -3232,6 +3232,7 @@ impl State {
             once!("textures picked by index: the card has no room for more; they wait");
         }
         let mut refused = 0;
+        let mut shared_deferred = 0;
         let baking = crate::texture::BAKING.get();
         before(0, || {
             // Room again: the slots held back while the card was full are
@@ -3553,7 +3554,7 @@ impl State {
             // Made in the PC's memory, wherever this slot's host texture is made
             // from here on (the mirror, or the upload after it): to the end of
             // the slot's turn.
-            let _in_pc = in_pc.then(crate::resource::InPc::new);
+            let _in_pc = in_pc.then(|| crate::resource::InPc::new(required));
             // Gate new host texture creation / staging on commit reserve after
             // `mapped == 0` reclamation (`texture_slot_gone`) has run, and
             // before mirroring a slot to an unuploaded texture.
@@ -3600,6 +3601,15 @@ impl State {
                 }
             };
             let placed = timed(6, || view.as_ref().and_then(crate::descriptor::host::placed_texture));
+            if in_pc && crate::resource::pc_texture_deferred() {
+                tells.tell(index, write, Told::Later(frame, (most / 8).max(1)));
+                served = false;
+                shared_deferred += 1;
+                if shared_deferred >= 32 {
+                    break;
+                }
+                continue;
+            }
             if crate::residency::upload_refused() {
                 served = false;
                 break;
@@ -3615,6 +3625,15 @@ impl State {
                 }
             };
             let texture = timed(5, || crate::resource::host_resource(resource));
+            if in_pc && crate::resource::pc_texture_deferred() {
+                tells.tell(index, write, Told::Later(frame, (most / 8).max(1)));
+                served = false;
+                shared_deferred += 1;
+                if shared_deferred >= 32 {
+                    break;
+                }
+                continue;
+            }
             if crate::residency::upload_refused() {
                 served = false;
                 break;

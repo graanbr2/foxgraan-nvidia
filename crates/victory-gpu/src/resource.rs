@@ -1265,6 +1265,8 @@ pub(crate) struct HostTexture {
     /// Whether its contents come from title memory ([`fills`]): counted in
     /// [`KINDS`] while it lives.
     filled: bool,
+    /// A fallback copy in non-local memory, tracked through deferred retirement.
+    in_pc: bool,
     /// Made without memory of its own (`crate::tiles`): the tiles its
     /// levels have been given. Its `bytes` are 0: what it holds of the card
     /// is counted there.
@@ -1797,11 +1799,13 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             Some(texture) => Some(texture),
             None => host_texture(&r.desc.level_from(base), r.host.state, clear),
         };
-        if MADE_IN_PC.replace(false) {
-            IN_PC_LIST.lock().unwrap_or_else(|e| e.into_inner()).push(this as usize);
-        }
+        let in_pc = MADE_IN_PC.replace(false);
         let Some(texture) = texture else {
-            r.host.refused.store(true, Relaxed);
+            // A memory-pressure deferral is not a format refusal. The
+            // existing texture slot must be able to retry on a later frame.
+            if !pc_texture_deferred() && !crate::residency::upload_refused() {
+                r.host.refused.store(true, Relaxed);
+            }
             return None;
         };
         let twin = twin_texture(&r.desc, &texture);
@@ -1822,6 +1826,12 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             None => HostTexture::new(texture, state),
         };
         host.base = base;
+        host.in_pc = in_pc;
+        if in_pc {
+            IN_PC_LIVE[0].fetch_add(1, Relaxed);
+            IN_PC_LIVE[1].fetch_add(host.bytes, Relaxed);
+            IN_PC_LIST.lock().unwrap_or_else(|e| e.into_inner()).push_back((this as usize, host.serial));
+        }
         host.grown.store(r.host.grown.swap(false, Relaxed), Relaxed);
         if base > 0 {
             HELD[0].fetch_add(1, Relaxed);
@@ -2086,6 +2096,7 @@ pub(crate) fn log_streamline_memory() {
     let [local_budget, local_used, ..] = own;
     let [nonlocal_budget, nonlocal_used, ..] = shared;
     let textures = KINDS[1].load(Relaxed);
+    let ram = crate::residency::memory_sample();
     tracing::info!(
         local_budget_mib = local_budget >> 20,
         local_use_mib = local_used >> 20,
@@ -2097,6 +2108,15 @@ pub(crate) fn log_streamline_memory() {
         texture_staging_mib = crate::texture::live_staging_bytes() >> 20,
         buffer_mirror_span_mib = crate::shadow::live_span_bytes() >> 20,
         host_headroom_mib = ?crate::residency::headroom().map(|bytes| bytes >> 20),
+        physical_free_mib = ?ram.as_ref().map(|r| r.physical_free >> 20),
+        available_commit_mib = ?ram.as_ref().map(|r| r.commit_available >> 20),
+        private_commit_mib = ?ram.as_ref().and_then(|r| r.private_commit).map(|bytes| bytes >> 20),
+        working_set_mib = ?ram.as_ref().and_then(|r| r.working_set).map(|bytes| bytes >> 20),
+        shared_texture_copies = IN_PC_LIVE[0].load(Relaxed),
+        shared_texture_mib = IN_PC_LIVE[1].load(Relaxed) >> 20,
+        shared_texture_deferred = crate::residency::shared_deferred(),
+        shared_texture_retired_mib = IN_PC_TRIMMED.load(Relaxed) >> 20,
+        shared_texture_promoted_candidate_mib = IN_PC_BACK[1].load(Relaxed) >> 20,
         "DLSS memory snapshot (accounting groups may overlap)"
     );
 }
@@ -2557,99 +2577,99 @@ pub(crate) fn let_go_idle() {
     }
 }
 
-/// Host copies made in the PC's memory while the card had no room
-/// ([`textures_in_pc`]) stayed there for good: sampled over the bus for the
-/// rest of the session (open item of v0.2.0-pre.5). Here, once the card is
-/// under its line again (the headroom [`line_for`] leaves for the host's own
-/// needs keeps what comes back from putting it over at once; the gate was a
-/// tenth of the budget below the line, which steady play never reached:
-/// 11.3 GB in use of an 11.0 GB budget with 24,000 textures in the PC's
-/// memory, 2026-11-28), those that nothing holds (no
-/// list not yet reset, no descriptor slot: the sweep's own rules, so no
-/// shader can be reading them) and that were not used for 2 s and 4 frames
-/// are let go, at most 64 MB a look; the next use makes the copy again,
-/// in the card's memory as there is room, and uploads the title's bytes.
-/// `VICTORY_TEXTURES_BACK=0`: they stay in the PC's memory, as before.
-/// Called by [`let_go_idle`] with the table of textures held (a texture
-/// leaves it before it is freed).
+/// Consider a bounded batch of shared texture copies. With local VRAM
+/// available, release idle copies so a future use can place them locally.
+/// Under host pressure, also release cold copies while local VRAM is full.
+/// The title's backing and active descriptor/list references always stay.
 #[cfg(windows)]
 fn back_to_card(all: &std::collections::BTreeSet<usize>, memory: Option<[u64; 4]>) {
     use std::sync::atomic::Ordering::Relaxed;
-    const IDLE_MS: u64 = 2_000;
-    const IDLE_FRAMES: u64 = 4;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var("VICTORY_TEXTURES_BACK").map_or(true, |v| v.trim() != "0")) {
+    let promote = *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURES_BACK").is_none_or(|v| v != "0"));
+    let promotion_room = memory
+        .filter(|&[budget, ..]| promote && budget != 0)
+        .map_or(0, |[budget, used, ..]| {
+            let used = used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept();
+            back_room(room_line(budget), used)
+        });
+    let pressure = crate::residency::shared_texture_policy() && crate::residency::critical_commit();
+    let (limit, idle_ms, idle_frames) = pc_trim_plan(promotion_room, pressure);
+
+    // The allocator records entries under `made`; release the queue lock
+    // before looking up a texture or taking that lock in the other order.
+    let scan = if limit == 0 { 256 } else { 1024 };
+    let candidates: Vec<_> = {
+        let mut queue = IN_PC_LIST.lock().unwrap_or_else(|e| e.into_inner());
+        let n = queue.len().min(scan);
+        queue.drain(..n).collect()
+    };
+    if candidates.is_empty() {
         return;
     }
-    let Some([budget, used, ..]) = memory else { return };
-    if budget == 0 {
-        return;
-    }
-    let used = used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept();
-    let room = back_room(room_line(budget), used);
-    if room == 0 {
-        return;
-    }
-    // Taken out of the list, and the list's lock let go: [`hosted`] takes
-    // it while it holds a texture's `made`, which is taken here below.
-    let mut list = std::mem::take(&mut *IN_PC_LIST.lock().unwrap_or_else(|e| e.into_inner()));
-    if list.is_empty() {
-        return;
-    }
+    let mut retained = Vec::new();
     let (mut went, mut bytes) = (0u64, 0u64);
-    list.retain(|&at| {
-        // Freed: out of the list.
+    for (at, serial) in candidates {
         if !all.contains(&at) {
-            return false;
+            continue;
         }
-        if bytes >= room {
-            return true;
-        }
-        // SAFETY: in the table, held by the caller: not freed meanwhile.
+        // SAFETY: the texture registry is held by the caller, so the
+        // object at this address cannot be freed while we inspect it.
         let r = unsafe { &*(at as *const Resource) };
-        let used = r.host.used.load(Relaxed);
-        let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-        let Some((host, _)) = made.as_ref() else {
-            // Let go already (the next copy is made where there is room).
-            return false;
+        let Ok(mut made) = r.host.made.try_lock() else {
+            retained.push((at, serial));
+            continue;
         };
-        if !in_pc_heap(&host.texture) {
-            return false;
+        let Some((host, _)) = made.as_ref() else { continue };
+        // The address can be reused, or the title texture can have a
+        // newer copy. The queue entry only names the original host copy.
+        if host.serial != serial || !host.in_pc {
+            continue;
         }
-        let idle = used != 0
-            && crate::host::long_ago(used, IDLE_MS, IDLE_FRAMES)
+        let used = r.host.used.load(Relaxed);
+        let idle = bytes < limit
+            && fills(&r.desc)
+            && used != 0
+            && crate::host::long_ago(used, idle_ms, idle_frames)
             && !crate::texture::host_wrote(at)
             && std::sync::Arc::strong_count(host) == 1
             && crate::host::references(&host.texture) == 1;
         if !idle {
-            return true;
+            retained.push((at, serial));
+            continue;
         }
-        // As the sweep lets one go (`let_go_idle`): its staging state with
-        // it, under the lock, so that the next use uploads it again.
+        // Invalidate staging before exposing a missing copy. Keep GPU
+        // lifetime under the existing submission retirement mechanism.
         crate::texture::unstage(at as This);
         r.host.wanted.store(u32::MAX, Relaxed);
         r.host.used.store(0, Relaxed);
-        if let Some((host, _)) = made.take() {
+        if let Some((host, twin)) = made.take() {
             r.host.gone.store(true, Relaxed);
             went += 1;
             bytes += host.bytes;
-            crate::host::retire(host);
+            KINDS[2].fetch_add(1, Relaxed);
+            KINDS[3].fetch_add(host.bytes, Relaxed);
+            drop(made);
+            crate::host::retire((host, twin));
         }
-        false
-    });
-    // Back with those added meanwhile.
-    IN_PC_LIST.lock().unwrap_or_else(|e| e.into_inner()).extend(list);
+    }
+    IN_PC_LIST.lock().unwrap_or_else(|e| e.into_inner()).extend(retained);
     if went > 0 {
-        let n = IN_PC_BACK[0].fetch_add(went, Relaxed) + went;
-        IN_PC_BACK[1].fetch_add(bytes, Relaxed);
-        if n == went || n / 500 != (n - went) / 500 {
-            tracing::info!(
-                so_far = n,
-                mb = IN_PC_BACK[1].load(Relaxed) >> 20,
-                now = went,
-                "textures in the PC's memory let go to be made again in the card's memory, the card having room (VICTORY_TEXTURES_BACK=0: they stay)"
-            );
+        if pressure {
+            IN_PC_TRIMMED.fetch_add(bytes, Relaxed);
+            tracing::debug!(textures = went, bytes, "cold shared texture copies scheduled for retirement");
+        } else {
+            IN_PC_BACK[0].fetch_add(went, Relaxed);
+            IN_PC_BACK[1].fetch_add(bytes, Relaxed);
         }
+    }
+}
+
+#[cfg(any(windows, test))]
+fn pc_trim_plan(promotion_room: u64, pressure: bool) -> (u64, u64, u64) {
+    if pressure {
+        (64 << 20, 15_000, 120)
+    } else {
+        (promotion_room, 2_000, 4)
     }
 }
 
@@ -2822,6 +2842,7 @@ impl HostTexture {
             state: std::sync::atomic::AtomicU32::new(state),
             bytes,
             filled: false,
+            in_pc: false,
             tiled: None,
             base: 0,
             serial: SERIAL.fetch_add(1, Relaxed) + 1,
@@ -2847,6 +2868,7 @@ impl HostTexture {
             state: std::sync::atomic::AtomicU32::new(state),
             bytes: 0,
             filled: false,
+            in_pc: false,
             tiled: Some(tiled),
             base: 0,
             serial: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
@@ -2867,6 +2889,10 @@ impl Drop for HostTexture {
         if self.filled {
             KINDS[0].fetch_sub(1, Relaxed);
             KINDS[1].fetch_sub(self.bytes, Relaxed);
+        }
+        if self.in_pc {
+            IN_PC_LIVE[0].fetch_sub(1, Relaxed);
+            IN_PC_LIVE[1].fetch_sub(self.bytes, Relaxed);
         }
     }
 }
@@ -2941,8 +2967,8 @@ pub(crate) fn made_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
 /// pre5-test4 (Series S, a budget of 6 GB): with the card at its line, the
 /// faces and some surfaces of the opening stayed black while 2,700 textures
 /// waited; read from the PC's memory they are slower to sample, not black.
-/// Only while the PC's memory shared with the card is under three quarters
-/// of the system's budget for it ([`pc_room`]).
+/// The shared DXGI budget chooses this route ([`pc_room`]); creating new
+/// storage also needs Windows commit headroom.
 #[cfg(windows)]
 pub(crate) fn textures_in_pc() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2958,7 +2984,8 @@ pub(crate) fn pc_room(memory: Option<[u64; 4]>) -> bool {
 
 #[cfg(windows)]
 thread_local! {
-    static IN_PC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static IN_PC: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static PC_DEFERRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The last host texture this thread made went into the PC's memory
     /// (set by [`host_texture_as`], taken by [`hosted`]).
     static MADE_IN_PC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -2968,24 +2995,19 @@ thread_local! {
 /// ([`textures_in_pc`]): [`back_to_card`] lets those copies go once the card
 /// has room again, so that their next use makes them in the card's memory.
 #[cfg(windows)]
-static IN_PC_LIST: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+static IN_PC_LIST: std::sync::Mutex<std::collections::VecDeque<(usize, u64)>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+#[cfg(windows)]
+static IN_PC_LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+#[cfg(windows)]
+static IN_PC_TRIMMED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Since the start: host copies in the PC's memory let go to be made again
 /// in the card's memory ([`back_to_card`]), their bytes.
 #[cfg(windows)]
 pub(crate) static IN_PC_BACK: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
-
-/// Whether `texture` lies in a custom heap of the PC's memory (as
-/// [`host_texture_as`] makes textures [`textures_in_pc`]); a reserved
-/// texture (no heap) is not.
-#[cfg(windows)]
-fn in_pc_heap(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> bool {
-    use windows::Win32::Graphics::Direct3D12::*;
-    let mut props = D3D12_HEAP_PROPERTIES::default();
-    // SAFETY: a plain query into a struct of ours.
-    unsafe { texture.GetHeapProperties(Some(&raw mut props), None) }
-        .is_ok_and(|()| props.Type == D3D12_HEAP_TYPE_CUSTOM && props.MemoryPoolPreference == D3D12_MEMORY_POOL_L0)
-}
 
 /// Textures made in the PC's memory ([`in_pc`]) since the start: count, bytes.
 #[cfg(windows)]
@@ -2994,12 +3016,12 @@ pub(crate) static IN_PC_MADE: [std::sync::atomic::AtomicU64; 2] = [const { std::
 /// While it lives, the host textures this thread makes for textures the title
 /// fills go into the PC's memory ([`textures_in_pc`]).
 #[cfg(windows)]
-pub(crate) struct InPc(bool);
+pub(crate) struct InPc(Option<bool>, bool);
 
 #[cfg(windows)]
 impl InPc {
-    pub(crate) fn new() -> Self {
-        Self(IN_PC.replace(true))
+    pub(crate) fn new(required: bool) -> Self {
+        Self(IN_PC.replace(Some(required)), PC_DEFERRED.replace(false))
     }
 }
 
@@ -3007,7 +3029,18 @@ impl InPc {
 impl Drop for InPc {
     fn drop(&mut self) {
         IN_PC.set(self.0);
+        PC_DEFERRED.set(self.1);
     }
+}
+
+#[cfg(windows)]
+pub(crate) fn pc_texture_deferred() -> bool {
+    PC_DEFERRED.get()
+}
+
+#[cfg(windows)]
+pub(crate) fn pc_texture_required() -> bool {
+    IN_PC.get() == Some(true)
 }
 
 /// A host texture like the title's: same description, in GPU memory,
@@ -3081,7 +3114,7 @@ fn host_texture_as(
     });
     // In the PC's memory ([`in_pc`]): a texture the title fills that only
     // shaders read, with no memory given level by level.
-    let pc = IN_PC.get() && !reserved && fills(desc) && clear_value.is_none() && d.flags & PC_FLAGS == 0;
+    let pc = IN_PC.get().is_some() && !reserved && fills(desc) && clear_value.is_none() && d.flags & PC_FLAGS == 0;
     let heap = if pc {
         D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_CUSTOM,
@@ -3135,6 +3168,18 @@ fn host_texture_as(
         });
         return Some(t);
     }
+    if pc && crate::residency::shared_texture_policy() {
+        // The pool above first tries already committed memory. Only charge
+        // this fallback if it would create a new committed allocation.
+        // SAFETY: d has the D3D12 layout and describes this texture.
+        let desc = unsafe { &*(&raw const d).cast::<D3D12_RESOURCE_DESC>() };
+        let bytes = unsafe { host.device.GetResourceAllocationInfo(0, std::slice::from_ref(desc)) }.SizeInBytes;
+        if bytes != u64::MAX && !crate::residency::admit_shared_growth(bytes, pc_texture_required()) {
+            PC_DEFERRED.set(true);
+            crate::residency::note_shared_deferred();
+            return None;
+        }
+    }
     let mut texture: Option<ID3D12Resource> = None;
     let made = if reserved {
         // The card's own layout of 64 KiB tiles, which a reserved texture
@@ -3177,6 +3222,7 @@ fn host_texture_as(
         && let Some(t) = &texture
         && let Err(e) = crate::host::resident(&host.device, t).and_then(|()| crate::host::mapped(&host.device))
     {
+        crate::residency::allocation_error(&e);
         tracing::warn!(error = %e, desc = ?d, "a host texture is not resident");
         texture = None;
     }
@@ -5411,6 +5457,33 @@ float4 lit() : SV_Target { return 1.0; }
         // 6 GB: 90 % (768 MiB would be more than a tenth).
         assert_eq!(line_for(6_000 * MIB), 6_000 * MIB / 100 * 90);
         assert_eq!(line_for(0), 0);
+    }
+
+    #[test]
+    fn shared_texture_pressure_reclaims_cold_copies_even_when_local_is_full() {
+        assert_eq!(pc_trim_plan(0, false), (0, 2_000, 4));
+        assert_eq!(pc_trim_plan(32 << 20, false), (32 << 20, 2_000, 4));
+        assert_eq!(pc_trim_plan(0, true), (64 << 20, 15_000, 120));
+        assert_eq!(pc_trim_plan(64 << 20, true), (64 << 20, 15_000, 120));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shared_texture_deferral_and_priority_are_scoped_to_the_slot() {
+        assert!(!pc_texture_deferred());
+        {
+            let _ordinary = InPc::new(false);
+            assert!(!pc_texture_required());
+            PC_DEFERRED.set(true);
+            {
+                let _required = InPc::new(true);
+                assert!(pc_texture_required());
+                assert!(!pc_texture_deferred());
+            }
+            assert!(pc_texture_deferred());
+        }
+        assert!(!pc_texture_required());
+        assert!(!pc_texture_deferred());
     }
 
     /// L0 copies come back once use is under the line, not a tenth of the
