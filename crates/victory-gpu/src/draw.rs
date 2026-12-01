@@ -4242,6 +4242,7 @@ impl State {
             size: [of.Width as u32, of.Height],
             slices: u32::from(of.DepthOrArraySize),
             depth_size: [seen.Width as u32, seen.Height],
+            reflection_alpha: role == Role::Miss && layer == crate::ambient::MISS_ALPHA,
         });
         if ran && role == Role::Miss {
             crate::ambient::note_miss(MissNote::Ran(layer));

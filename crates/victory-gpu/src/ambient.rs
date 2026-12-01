@@ -216,7 +216,7 @@ const SOURCE: &str = r#"
 cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
-    float follow; float most; float air; float once;
+    float follow; float most; float air; float once_or_alpha_clamp;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -252,7 +252,7 @@ void keep(uint3 at : SV_DispatchThreadID) {
         c /= max(1.0, dot(c, LUMA) / 20.0);
         // Not the stand-in's own light, reflected (`once`).
         float4 share = cells[SHARES + (at.y * CX + at.x) * 25 + y * 5 + x];
-        sum += once > 0.0 && share.y > 0.0 ? c * saturate(share.x) : c;
+        sum += once_or_alpha_clamp > 0.0 && share.y > 0.0 ? c * saturate(share.x) : c;
     }
     cells[at.y * CX + at.x] = float4(sum / 25.0, 1.0);
 }
@@ -383,7 +383,13 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     float3 was = reflected[at.xy];
     was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
     float has = dot(was, LUMA);
-    was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
+    float cap = dot(found, LUMA);
+    if (once_or_alpha_clamp != 0.0) {
+        // Avoid adding ambient light to dark or empty transparent texels.
+        if (has > cap) reflected[at.xy] = was * (cap / has);
+        return;
+    }
+    was *= min(1.0, cap / max(has, 1e-6));
     reflected[at.xy] = lerp(found, was, constant);
 }
 #endif
@@ -479,7 +485,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
     was *= min(1.0, top / max(has, 1e-6));
     float3 now = max(was, found);
     light[p] = pack(now);
-    if (once > 0.0) {
+    if (once_or_alpha_clamp > 0.0) {
         // At the places the next keep reads, the share of the light that is
         // the title's own.
         float2 gc = (float2(p) + 0.5) / size * float2(CX, CY);
@@ -588,6 +594,7 @@ pub(crate) struct Views {
     pub(crate) slices: u32,
     /// The size of the depth (the image's but for [`Role::Miss`]).
     pub(crate) depth_size: [u32; 2],
+    pub(crate) reflection_alpha: bool,
 }
 
 /// For the line every ten seconds: what the stand-in for reflections did.
@@ -726,7 +733,14 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[8] = 0.04f32.to_bits();
     words[9] = 4.0f32.to_bits();
     words[10] = air().to_bits();
-    words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
+    let last_flag = if role == Role::Miss {
+        static CLAMP: OnceLock<bool> = OnceLock::new();
+        views.reflection_alpha
+            && *CLAMP.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_ALPHA_CLAMP").is_some_and(|v| v == "1"))
+    } else {
+        once()
+    };
+    words[11] = if last_flag { 1.0f32 } else { 0.0 }.to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
