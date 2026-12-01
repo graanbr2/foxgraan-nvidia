@@ -450,6 +450,18 @@ static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT, 0));
 static PC_TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(STAGING_KEPT, PC_BLOCK));
 static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT, BLOCK));
 
+/// Capacity, reusable bytes, and bytes still resting in a host-memory pool.
+/// The periodic frame log does not wait for an allocation to finish.
+fn host_pool_bytes<B: Clone>(pool: &Mutex<Pool<B>>) -> Option<[u64; 3]> {
+    let pool = pool.try_lock().ok()?;
+    let free = pool.blocks.iter().flatten().map(|block| block.free.1).sum();
+    Some([pool.blocks() as u64 * pool.size(), free, pool.resting_bytes])
+}
+
+pub(crate) fn host_bytes() -> [Option<[u64; 3]>; 2] {
+    [host_pool_bytes(&PC_TEXTURES), host_pool_bytes(&STAGING)]
+}
+
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }

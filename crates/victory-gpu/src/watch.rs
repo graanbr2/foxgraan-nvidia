@@ -60,6 +60,8 @@ impl Journal {
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
         let before = self.written.insert(page, now).unwrap_or(0);
         self.written_fast.insert(page, now);
+        let bucket = &mut self.latest_write[write_bucket(page / WRITE_GROUP_PAGES)];
+        *bucket = (*bucket).max(now);
         if parts == WHOLE || !parts_on() {
             self.parts.remove(&page);
             return before;
@@ -136,6 +138,9 @@ struct Journal {
     written: BTreeMap<usize, u64>,
     /// O(1) lookup mirror of `written` for narrow page spans.
     written_fast: std::collections::HashMap<usize, u64, std::hash::BuildHasherDefault<PageHash>>,
+    /// Upper bound on the last write to each group of pages. Collisions
+    /// can make us fall back to the exact journal, never accept stale data.
+    latest_write: [u64; WRITE_BUCKETS],
     /// The same for each of a page's sixteen parts ([`KERNEL_PAGE`]), where
     /// the parts are known ([`parts_on`]); a page that is not here was
     /// written whole, as far as anyone knows.
@@ -151,10 +156,46 @@ struct Journal {
     kept: bool,
 }
 
+const WRITE_GROUP_PAGES: usize = 32;
+const WRITE_BUCKETS: usize = 4096;
+
+fn write_bucket(group: usize) -> usize {
+    (group ^ (group >> 12) ^ (group >> 24)) & (WRITE_BUCKETS - 1)
+}
+
+/// Whether a sorted, merged list of page ranges contains this whole range.
+fn covers(ranges: &[(usize, usize)], first: usize, last: usize) -> bool {
+    let pos = ranges.partition_point(|&(a, _)| a <= first);
+    pos > 0 && ranges[pos - 1].1 >= last
+}
+
 impl Journal {
+    const fn new() -> Self {
+        Self {
+            written: BTreeMap::new(),
+            written_fast: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
+            latest_write: [0; WRITE_BUCKETS],
+            parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
+            ahead: Vec::new(),
+            ahead_asked: 0,
+            kept: false,
+        }
+    }
+
     fn ahead_contains(&self, first: usize, last: usize) -> bool {
-        let pos = self.ahead.partition_point(|&(a, _)| a <= first);
-        pos > 0 && self.ahead[pos - 1].1 >= last
+        covers(&self.ahead, first, last)
+    }
+
+    /// Proof based on the journal already covering this range. Applies only
+    /// when the copy was taken as a whole and the scan would span many pages.
+    fn unchanged_groups(&self, first: usize, last: usize, taken: u64) -> bool {
+        if taken == 0 || last - first < 8 {
+            return false;
+        }
+        let first_group = first / WRITE_GROUP_PAGES;
+        let last_group = (last - 1) / WRITE_GROUP_PAGES;
+        last_group - first_group < 16
+            && (first_group..=last_group).all(|group| self.latest_write[write_bucket(group)] <= taken)
     }
 
     fn written_in(&self, first: usize, last: usize) -> Vec<(usize, u64)> {
@@ -201,14 +242,7 @@ fn merge_ahead(ahead: &mut Vec<(usize, usize)>) {
 /// one lock for all of it those threads ran one at a time: 22 of 96 looks at
 /// the submitting thread, and one in six of those at the six threads beside
 /// it, found it waiting for that lock (run pooloff1).
-static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
-    written: BTreeMap::new(),
-    written_fast: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
-    parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
-    ahead: Vec::new(),
-    ahead_asked: 0,
-    kept: false,
-});
+static JOURNAL: RwLock<Journal> = RwLock::new(Journal::new());
 
 static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -812,7 +846,7 @@ pub(crate) fn ask_more(ranges: &[(usize, usize)]) -> bool {
     // (Outside the journal's lock: `published` has locks of its own.)
     let all_held = ranges.iter().all(|&(start, end)| {
         let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-        start >= end || published(start, end) || held.iter().any(|&(a, b)| a <= first && last <= b)
+        start >= end || covers(&held, first, last) || published(start, end)
     });
     if all_held {
         return false;
@@ -835,10 +869,7 @@ fn ask_rest(ranges: &[(usize, usize)]) {
         .iter()
         .filter(|&&(start, end)| start < end && !published(start, end))
         .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
-        .filter(|&(first, last)| {
-            let pos = ahead.partition_point(|&(a, _)| a <= first);
-            !(pos > 0 && ahead[pos - 1].1 >= last)
-        })
+        .filter(|&(first, last)| !covers(&ahead, first, last))
         .collect();
     let _held = Askings::hold_or_all(merged(alone.clone()));
     // `ask_ahead` leaves a range that lies alone to `writes`, which asks
@@ -851,9 +882,7 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     let mut written = Vec::new();
     let mut extra: Vec<(usize, usize)> = Vec::new();
     for (first, last) in alone {
-        let pos = ahead.partition_point(|&(a, _)| a <= first);
-        let covered = (pos > 0 && ahead[pos - 1].1 >= last)
-            || extra.iter().any(|&(a, b)| a <= first && last <= b);
+        let covered = covers(&ahead, first, last) || extra.iter().any(|&(a, b)| a <= first && last <= b);
         if !covered && let Some(pages) = kernel_written(first, last) {
             written.extend(pages);
             extra.push((first, last));
@@ -1093,6 +1122,11 @@ pub(crate) fn nothing_new_in(j: &JournalRead, start: usize, end: usize, base: us
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
         return false;
     };
+    // We can skip visiting each historical page entry only after the
+    // normal coverage check. Newly writable views still require a query.
+    if ranged != 0 && crate::toggled!("VICTORY_REFRESH_INDEX") && j.unchanged_groups(first, last, ranged) {
+        return true;
+    }
     if !(ranged != 0 || taken.iter().all(|&at| at != 0)) {
         return false;
     }
@@ -3768,14 +3802,7 @@ mod parts_tests {
 
     #[test]
     fn the_parts_of_a_page_written_since_it_was_taken() {
-        let mut j = Journal {
-            written: BTreeMap::new(),
-            written_fast: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
-            parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
-            ahead: Vec::new(),
-            ahead_asked: 0,
-            kept: false,
-        };
+        let mut j = Journal::new();
         assert_eq!(j.parts_since(7, 0), WHOLE);
         assert_eq!(j.note(7, WHOLE, 3), 0);
         // Parts 0 and 5 at 4, part 5 again at 6: at 2 the whole page is due.
@@ -3792,6 +3819,42 @@ mod parts_tests {
         // A page never written before: what was not named was never written.
         assert_eq!(j.note(9, 0b100, 9), 0);
         assert_eq!(j.parts_since(9, 5), 0b100);
+    }
+
+    #[test]
+    fn group_summary_can_only_skip_pages_with_no_newer_write() {
+        let mut j = Journal::new();
+        for (page, write) in [(16, 4), (63, 8), (64, 10), (96, 12), (9, 13)] {
+            j.note(page, WHOLE, write);
+        }
+        for first in 0..128 {
+            for last in (first + 8)..=128 {
+                for taken in 0..=14 {
+                    if j.unchanged_groups(first, last, taken) {
+                        assert!(taken != 0);
+                        assert!(j.written.range(first..last).all(|(_, write)| *write <= taken));
+                    }
+                }
+            }
+        }
+        assert!(j.unchanged_groups(32, 64, 8));
+        assert!(!j.unchanged_groups(32, 65, 8));
+        assert!(!j.unchanged_groups(32, 40, 0));
+        assert_eq!(write_bucket(0), write_bucket(WRITE_BUCKETS + 1));
+        j.note((WRITE_BUCKETS + 1) * WRITE_GROUP_PAGES, WHOLE, 15);
+        // A collision may make a clean range go through the exact scan.
+        assert!(!j.unchanged_groups(0, 32, 14));
+    }
+
+    #[test]
+    fn coverage_search_does_not_bridge_a_gap() {
+        let ranges = [(1, 5), (7, 9), (14, 23)];
+        assert!(covers(&ranges, 1, 5));
+        assert!(covers(&ranges, 16, 18));
+        assert!(!covers(&ranges, 0, 3));
+        assert!(!covers(&ranges, 3, 8));
+        assert!(!covers(&ranges, 9, 10));
+        assert!(!covers(&[], 7, 9));
     }
 }
 

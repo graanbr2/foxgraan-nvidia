@@ -2136,12 +2136,6 @@ pub(crate) fn line(frames: f64) {
     if sr_vram_errors + fg_vram_errors > 0 {
         tracing::warn!(sr_vram_errors, fg_vram_errors, "Streamline VRAM failures since the previous frame sample");
     }
-    if plan.dlss {
-        static LINES: AtomicU32 = AtomicU32::new(0);
-        if LINES.fetch_add(1, Relaxed).is_multiple_of(5) {
-            crate::resource::log_streamline_memory();
-        }
-    }
     if plan.framegen {
         let (missed, all) = (TITLE_MARKERS_MISSED.swap(0, Relaxed), TITLE_MARKERS_ALL.swap(0, Relaxed));
         tracing::info!(

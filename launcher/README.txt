@@ -82,15 +82,19 @@ Further switches One NAME=value a line; see the repository's README.
 
 RTX 5070 comparison
 -------------------
-Series X 1440p, DLSS Balanced, FG 2x, title's 30 FPS cap and Full logging.
-Keep VICTORY_FG_HEADROOM_MB=1280 and Normal priority. Reuse the same cache
-and run the same route for at least 30 minutes after initial loading.
-The new shared texture policy is on by default. It checks Windows commit
-before allocating new shared texture storage and retires cold copies under
-pressure. The log separates private commit, RAM usage and shared textures.
+Series X 1440p, DLSS Balanced, Frame Generation Off, the title's 30 FPS cap
+and Full logging. Keep the previous priority and texture settings. Reuse the
+same cache, let preparation finish and drive the same route for 30 minutes.
+Keep prepare.log and the session log. Compare the frame-time percentiles,
+the time spent preparing submissions and the appearance of streamed textures.
+The memory snapshot runs with or without DLSS. It includes pool capacity,
+reusable space and space waiting to be reused. These figures overlap with
+other memory counters and should be compared separately.
 
 Optional comparisons in Further switches, one per run:
 
+- VICTORY_REFRESH_INDEX=0: visit each previously written page for a covered
+  range, with the original checks. This is for comparing the same build.
 - VICTORY_SHARED_TEXTURE_PRESSURE=0: use the earlier admission and pressure
   budgets for comparison.
 - VICTORY_FG_HEADROOM_MB=1280: reserve room for DLSS by admitting fewer

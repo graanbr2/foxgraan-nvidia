@@ -2086,10 +2086,10 @@ pub(crate) fn room_terms(memory: Option<[u64; 4]>) -> Option<[u64; 6]> {
     )
 }
 
-/// Lightweight memory snapshot next to the DLSS rate counters, including the
+/// Lightweight periodic memory snapshot, including the
 /// driver budget and the texture queue's effective limit.
 #[cfg(windows)]
-pub(crate) fn log_streamline_memory() {
+pub(crate) fn log_graphics_memory() {
     use std::sync::atomic::Ordering::Relaxed;
     let Some(host) = crate::host::host() else { return };
     let Some([own, shared]) = host.video_memory_groups() else { return };
@@ -2097,6 +2097,7 @@ pub(crate) fn log_streamline_memory() {
     let [nonlocal_budget, nonlocal_used, ..] = shared;
     let textures = KINDS[1].load(Relaxed);
     let ram = crate::residency::memory_sample();
+    let [pc_pool, staging_pool] = crate::pool::host_bytes();
     tracing::info!(
         local_budget_mib = local_budget >> 20,
         local_use_mib = local_used >> 20,
@@ -2117,7 +2118,14 @@ pub(crate) fn log_streamline_memory() {
         shared_texture_deferred = crate::residency::shared_deferred(),
         shared_texture_retired_mib = IN_PC_TRIMMED.load(Relaxed) >> 20,
         shared_texture_promoted_candidate_mib = IN_PC_BACK[1].load(Relaxed) >> 20,
-        "DLSS memory snapshot (accounting groups may overlap)"
+        shared_pool_capacity_mib = ?pc_pool.map(|p| p[0] >> 20),
+        shared_pool_reusable_mib = ?pc_pool.map(|p| p[1] >> 20),
+        shared_pool_resting_mib = ?pc_pool.map(|p| p[2] >> 20),
+        staging_pool_capacity_mib = ?staging_pool.map(|p| p[0] >> 20),
+        staging_pool_reusable_mib = ?staging_pool.map(|p| p[1] >> 20),
+        staging_pool_resting_mib = ?staging_pool.map(|p| p[2] >> 20),
+        idle_snapshot_capacity_mib = ?crate::shadow::idle_snapshot_bytes().map(|bytes| bytes >> 20),
+        "graphics memory snapshot (accounting groups may overlap)"
     );
 }
 
