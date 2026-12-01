@@ -5,6 +5,9 @@ on:
     branches: [main, 'foxgraan-*']
 permissions:
   contents: read
+concurrency:
+  group: foxgraan-windows-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   windows:
     runs-on: windows-latest
@@ -18,7 +21,7 @@ jobs:
       - name: Check the asset policy
         run: cargo xtask policy
       - name: Test the Windows workspace
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked -- --test-threads=1 --nocapture
       - name: Build and check the launcher and Windows package
         shell: pwsh
         run: |
