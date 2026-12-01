@@ -722,6 +722,10 @@ pub fn serving() -> bool {
 
 /// Whether DLSS is to take the title's upscale dispatches (`VICTORY_DLSS=1`
 /// and Streamline loaded).
+pub(crate) fn framegen_requested() -> bool {
+    PLAN.get().is_some_and(|plan| plan.framegen)
+}
+
 pub fn upscaling() -> bool {
     PLAN.get().is_some_and(|p| p.dlss)
 }

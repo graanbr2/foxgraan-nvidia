@@ -1895,6 +1895,12 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     // (With the tiles of the copies made level by level, whose own bytes
     // count as none: `crate::tiles`.)
     let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
+    if let Some([budget, used, ..]) = memory
+        && let Some(limit) = framegen_room_line(budget)
+        && used >= limit
+    {
+        return false;
+    }
     if let Some(limit) = limit {
         return filled < limit;
     }
@@ -2114,11 +2120,32 @@ pub(crate) fn room_percent() -> u64 {
 #[cfg(windows)]
 pub(crate) fn room_line(budget: u64) -> u64 {
     static SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *SET.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_ROOM_PERCENT").is_some()) {
+    let original = if *SET.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_ROOM_PERCENT").is_some()) {
         budget / 100 * room_percent()
     } else {
         line_for(budget)
+    };
+    framegen_room_line(budget).map_or(original, |limit| original.min(limit))
+}
+
+/// Optional minimum raw headroom for Frame Generation. Free space inside a texture
+/// pool is still charged to the process and cannot be used by Streamline.
+#[cfg(windows)]
+fn framegen_room_line(budget: u64) -> Option<u64> {
+    static HEADROOM: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    if !crate::streamline::framegen_requested() {
+        return None;
     }
+    let reserve = (*HEADROOM.get_or_init(|| {
+        std::env::var("VICTORY_FG_HEADROOM_MB")
+            .ok()?
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|&mib| mib > 0)
+            .map(|mib| mib.saturating_mul(1 << 20))
+    }))?;
+    Some(budget.saturating_sub(reserve.min(budget / 4)))
 }
 
 /// The budget less what is left free for the host's own needs that are
