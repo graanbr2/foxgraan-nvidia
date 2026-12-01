@@ -1,4 +1,21 @@
-# foxhound
+# Foxgraan-NVIDIA
+
+Fork of [Foxhound v0.8.2](https://github.com/readmet3xt-lab/foxhound/releases/tag/v0.8.2).
+The Windows package is built by the **Foxgraan Windows** workflow. Open
+`Foxgraan-NVIDIA.exe` with the original Foxhound closed on the first run.
+Your settings, imported pipeline book, shader cache, and saves live in
+`%LOCALAPPDATA%\foxgraan-nvidia`. The NVIDIA driver can rebuild pipelines for
+the new executable path. Original project documentation and credits follow.
+
+On the experimental branch, use **Further switches** at most one experiment
+at a time and restart to apply it:
+
+- `VICTORY_FG_HEADROOM_MB=1280` sets a trial texture admission margin for
+  DLSS Frame Generation. Compare effective headroom, texture arrival and
+  stutters with the same settings and route. The default leaves stock admission.
+- `VICTORY_AMBIENT_ALPHA_CLAMP=1` caps the luminance of transparent
+  reflection misses without lifting dark glass. Compare the same indoor scene
+  and water with the switch absent, using the same settings and camera.
 
 A fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer that runs an Xbox Series title
 natively on Windows from files **you** supply. foxhound is tuned for **NVIDIA RTX** GPUs: DLSS Super Resolution and
