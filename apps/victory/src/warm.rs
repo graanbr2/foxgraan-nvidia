@@ -26,6 +26,17 @@ fn folder() -> Result<PathBuf> {
     Ok(cfg.cache_subdir("shaders")?.with_file_name("pipelines"))
 }
 
+fn driver_cache_fingerprint(exe: &Path, bytes: impl std::io::Read, host: &str) -> std::io::Result<String> {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"foxgraan-driver-pipelines-v1\0");
+    hash.update(host.as_bytes());
+    hash.update(b"\0");
+    hash.update(exe.as_os_str().as_encoded_bytes());
+    hash.update(b"\0");
+    hash.update_reader(bytes)?;
+    Ok(hash.finalize().to_hex()[..32].to_owned())
+}
+
 pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, these: Option<String>) -> Result<()> {
     let dir = folder()?;
     if let Some(these) = these {
@@ -33,19 +44,15 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     }
     let began = Instant::now();
     victory_hle::known_pipelines::use_translations(dir.with_file_name("shaders"));
-    let fingerprint = known::fingerprint();
-    let done_file = dir.join("warm-done.txt");
-    let bad_file = dir.join("warm-bad.txt");
+    // Driver work from a different executable path or build cannot be
+    // assumed to be present. The shader cache and the title's book remain shared.
+    let exe = std::env::current_exe()?.canonicalize()?;
+    let fingerprint = driver_cache_fingerprint(&exe, std::fs::File::open(&exe)?, &known::fingerprint())?;
+    let done_file = dir.join(format!("warm-done-{fingerprint}.txt"));
+    let bad_file = dir.join(format!("warm-bad-{fingerprint}.txt"));
     let keys = known::keys(&dir);
     let listed = std::fs::read_to_string(&done_file).unwrap_or_default();
-    let mut done: HashSet<&str> = HashSet::new();
-    for line in listed.lines() {
-        if let Some((of, key)) = line.split_once(' ')
-            && of == fingerprint
-        {
-            done.insert(key);
-        }
-    }
+    let done: HashSet<&str> = listed.lines().collect();
     let bad = std::fs::read_to_string(&bad_file).unwrap_or_default();
     let bad: HashSet<&str> = bad.lines().filter_map(|l| l.split(' ').next()).collect();
     let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
@@ -93,7 +100,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                                 println!("{count} of {}, {:.0} s", all.len(), began.elapsed().as_secs_f64());
                             }
                             drop(state);
-                            let _ = writeln!(lock(&done_out), "{fingerprint} {}", keys[n]);
+                            let _ = writeln!(lock(&done_out), "{}", keys[n]);
                         });
                         rest = &rest[made.min(rest.len())..];
                         match (ended, rest.split_first()) {
@@ -152,9 +159,12 @@ fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Opt
     let hung = AtomicBool::new(false);
     let mut made = 0;
     std::thread::scope(|s| {
-        s.spawn(|| {
-            while !over.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(500));
+        let watchdog = s.spawn(|| {
+            loop {
+                std::thread::park_timeout(Duration::from_millis(500));
+                if over.load(Ordering::Acquire) {
+                    return;
+                }
                 if lock(&heard).elapsed() > LONGEST {
                     hung.store(true, Ordering::Relaxed);
                     let _ = lock(&process).kill();
@@ -173,7 +183,8 @@ fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Opt
                 each(n, ms, there == "1");
             }
         }
-        over.store(true, Ordering::Relaxed);
+        over.store(true, Ordering::Release);
+        watchdog.thread().unpark();
     });
     let status = lock(&process).wait();
     let well = status.as_ref().is_ok_and(|s| s.success());
@@ -207,4 +218,21 @@ fn make(dir: &Path, these: &str) -> Result<()> {
     // Without what a run's end does (nothing to save, the host's threads).
     let _ = out.flush();
     std::process::exit(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn warm_marker_changes_with_executable_path_build_and_host() {
+        let fingerprint = |path, build: &[u8], host| {
+            driver_cache_fingerprint(Path::new(path), build, host).unwrap()
+        };
+        let first = fingerprint("control/victory.exe", b"build a", "driver a");
+        assert_eq!(first, fingerprint("control/victory.exe", b"build a", "driver a"));
+        assert_ne!(first, fingerprint("experimental/victory.exe", b"build a", "driver a"));
+        assert_ne!(first, fingerprint("control/victory.exe", b"build b", "driver a"));
+        assert_ne!(first, fingerprint("control/victory.exe", b"build a", "driver b"));
+    }
 }

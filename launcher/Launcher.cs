@@ -558,6 +558,7 @@ namespace Foxhound
             "VICTORY_FRAME_INTERVAL_MS", "VICTORY_RECORD", "VICTORY_LOG", "VICTORY_GAME_DIR", "VICTORY_LEVELS_ON_DEMAND", "VICTORY_RIPE_BLOCKS",
             "VICTORY_AMBIENT", "VICTORY_AMBIENT_AIR", "VICTORY_AMBIENT_SPECULAR", "VICTORY_DISPLAY", "VICTORY_LAUNCHER_KEYS", "VICTORY_CONTROLS_FILE",
             "VICTORY_PLACED_ORDER", "VICTORY_FRAMEGEN_FRAMES", "VICTORY_DATA_DIR", "VICTORY_GAMERTAG", "VICTORY_TEARING", "VICTORY_FSR_FRAMEGEN", "VICTORY_LEAVE_OUT", "VICTORY_HELPER_PRIORITY", "VICTORY_FG_RECT", "VICTORY_FG_BARS_CLEAR",
+            "VICTORY_CARD_AWAKE", "VICTORY_PIPELINE_WAIT_MS", "VICTORY_FG_HEADROOM_MB", "VICTORY_AMBIENT_ALPHA_CLAMP",
         };
 
         public static bool SeriesS(Store s) { return s.Get("resolution", "1440") == "1080"; }
@@ -605,6 +606,7 @@ namespace Foxhound
                 if (fg == "1" || fg == "3" || fg == "4")
                 {
                     env["VICTORY_FRAMEGEN"] = "1";
+                    env["VICTORY_CARD_AWAKE"] = "0";
                     // 3x and 4x: Multi Frame Generation, RTX 50 only (the layer asks no more than the card can).
                     if (fg != "1" && card.Rtx50) env["VICTORY_FRAMEGEN_FRAMES"] = fg;
                 }
@@ -1828,10 +1830,10 @@ namespace Foxhound
                     if (last > 0) { int t = last; Ui(delegate { store.Set("shader_total", t.ToString()); store.Save(); }); }
                 }
                 began = DateTime.Now;
-                Stage("Compiling pipelines", "Those earlier runs asked for. Seconds; much longer after an update of Foxhound or of the graphics driver.", -1, 0);
+                Stage("Compiling pipelines", "Pipelines used by earlier runs. The first run from a new folder, build or driver can take longer.", -1, 0);
                 int known = -1;
                 Ui(delegate { if (loading != null) loading.CanSkip(true); });
-                RunTool("warm", toolEnv, prepLog, delegate(string line)
+                RunTool("warm --used", toolEnv, prepLog, delegate(string line)
                 {
                     Match k = Regex.Match(line, @"^(\d+) pipelines known");
                     if (k.Success) known = int.Parse(k.Groups[1].Value);

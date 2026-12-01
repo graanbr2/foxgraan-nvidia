@@ -1,8 +1,8 @@
-Foxgraan-NVIDIA (control build)
-======================
+Foxgraan-NVIDIA (experimental build)
+===================================
 
-This control build uses the Foxhound v0.8.2 rendering layer. Close the original
-Foxhound before the first run so its saves and pipeline book are settled.
+This build is based on Foxhound v0.8.2. Close the original Foxhound before
+the first run so its saves and pipeline book are settled.
 The launcher copies local saves and compatible shader and pipeline records
 into its own directory on first use. The driver warms up in the new folder.
 
@@ -45,8 +45,9 @@ Start
    12 GB, 1440p); for other hardware its choices are rules, not tests.
    - First time, and after an update of Foxhound: the title's shaders are
      translated behind a loading screen (2 to 5 minutes).
-   - Every time: the pipelines earlier runs asked for are compiled (seconds;
-     minutes after an update of Foxhound or of the graphics driver).
+   - Every time: the launcher prewarms pipelines used in earlier runs. Allow the
+     first warm-up after a new folder, build or driver to finish. The existing
+     shader translations and catalogue are reused when compatible.
    - The first time you reach a scene, its pipelines are compiled while you
      play (short hitches). They are remembered; the next start compiles them
      ahead.
@@ -78,6 +79,21 @@ Texture loading  All detail loaded (12 GB or more) / detail on demand.
 Frame rate       The title's own 30 fps / a 60 fps target (experimental).
 Process priority Normal / above normal / high.
 Further switches One NAME=value a line; see the repository's README.
+
+RTX 5070 comparison
+-------------------
+Series X 1440p, DLSS Balanced, FG 2x, title's 30 FPS cap and Full logging.
+The launcher disables the card keep-awake work for DLSS Frame Generation.
+After a run with the same settings and warmed cache, test one change at a
+time in Further switches. Use the same route for 15–20 minutes.
+
+- VICTORY_FG_HEADROOM_MB=1280: reserve room for DLSS by admitting fewer
+  textures near the Windows GPU budget. Compare FG interruptions and texture
+  arrival.
+- VICTORY_PIPELINE_WAIT_MS=100: compare short pipeline waits in gameplay.
+  Check for missing geometry or effects. Screen passes keep their own budget.
+- VICTORY_AMBIENT_ALPHA_CLAMP=1: compare bright reflections on transparent
+  surfaces in the same scene.
 
 Where things are
 ----------------

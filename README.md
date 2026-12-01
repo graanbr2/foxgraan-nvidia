@@ -7,8 +7,16 @@ Your settings, imported pipeline book, shader cache, and saves live in
 `%LOCALAPPDATA%\foxgraan-nvidia`. The NVIDIA driver can rebuild pipelines for
 the new executable path. Original project documentation and credits follow.
 
-On the experimental branch, use **Further switches** at most one experiment
-at a time and restart to apply it:
+The experimental launcher keeps the existing shader cache and pipeline book.
+It prewarms the pipelines requested on past runs and tracks completion by
+executable path and build, driver, and shader settings. Allow the first warm-up
+for a new executable to finish; later opens from the same folder resume it.
+The full game log records waits of 50 ms or more with the title frame, pipeline
+key, and whether the result was ready.
+
+DLSS Frame Generation uses `VICTORY_CARD_AWAKE=0` in this launcher. On the
+RTX 5070 test this removed the sustained 14 rendered FPS plateau with FG 2x.
+For a comparison, add one line to **Further switches** and restart:
 
 - `VICTORY_FG_HEADROOM_MB=1280` sets a trial texture admission margin for
   DLSS Frame Generation. Compare effective headroom, texture arrival and
@@ -16,6 +24,15 @@ at a time and restart to apply it:
 - `VICTORY_AMBIENT_ALPHA_CLAMP=1` caps the luminance of transparent
   reflection misses without lifting dark glass. Compare the same indoor scene
   and water with the switch absent, using the same settings and camera.
+- `VICTORY_PIPELINE_WAIT_MS=100` gives ordinary passes less time to wait per
+  frame. The extended budget for lighting and other screen passes still
+  applies. Look for missing geometry or effects while comparing long frames.
+
+For the RTX 5070 comparison, use Series X 1440p, DLSS Balanced, FG 2x and the
+title's 30 FPS cap. Run the same route with Full logging for 15–20 minutes.
+Test `VICTORY_FG_HEADROOM_MB=1280` first after a run with the same settings
+and warmed cache. Compare the frame-time samples, Streamline VRAM errors and
+texture quality. Record the morning indoor scene for the visual comparison.
 
 A fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer that runs an Xbox Series title
 natively on Windows from files **you** supply. foxhound is tuned for **NVIDIA RTX** GPUs: DLSS Super Resolution and
