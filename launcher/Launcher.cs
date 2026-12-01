@@ -31,8 +31,8 @@ using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-[assembly: AssemblyTitle("Foxhound launcher")]
-[assembly: AssemblyProduct("Foxhound")]
+[assembly: AssemblyTitle("Foxgraan-NVIDIA launcher")]
+[assembly: AssemblyProduct("Foxgraan-NVIDIA")]
 [assembly: AssemblyDescription("Settings and start for the foxhound layer")]
 [assembly: AssemblyCompany("readmet3xt-lab")]
 [assembly: AssemblyCopyright("GPL-3.0-or-later")]
@@ -108,17 +108,35 @@ namespace Foxhound
     // launcher.ini: key=value lines; in a value a line break is written as \n, a backslash as two.
     class Store
     {
-        public static readonly string Dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "foxhound");
+        public static readonly string Dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "foxgraan-nvidia");
+        public static readonly string FoxhoundDir = Path.Combine(Path.GetDirectoryName(Dir), "foxhound");
+        public static readonly string VictoryDir = Path.Combine(Path.GetDirectoryName(Dir), "victory");
         public static readonly string LogDir = Path.Combine(Dir, "logs");
         readonly Dictionary<string, string> values = new Dictionary<string, string>();
         static string File_ { get { return Path.Combine(Dir, "launcher.ini"); } }
 
         public static Store Load()
         {
+            if (File.Exists(File_)) return Read(File_);
+            Store original = Read(Path.Combine(FoxhoundDir, "launcher.ini"));
+            Store s = new Store();
+            foreach (string key in new[] { "game_exe", "streamline_dir", "resolution", "dlss", "framegen", "fps", "vram", "textures", "ambient", "display", "profile", "water" })
+                if (original.Has(key)) s.Set(key, original.Get(key, ""));
+            return s;
+        }
+
+        public static string PreviousCacheDir()
+        {
+            string folder = Read(Path.Combine(FoxhoundDir, "launcher.ini")).Get("cache_dir", "");
+            return Path.IsPathRooted(folder) && Directory.Exists(folder) ? folder : Path.Combine(VictoryDir, "cache");
+        }
+
+        static Store Read(string file)
+        {
             Store s = new Store();
             try
             {
-                foreach (string line in File.ReadAllLines(File_, Encoding.UTF8))
+                foreach (string line in File.ReadAllLines(file, Encoding.UTF8))
                 {
                     int eq = line.IndexOf('=');
                     if (eq > 0) s.values[line.Substring(0, eq)] = Unescape(line.Substring(eq + 1));
@@ -557,7 +575,7 @@ namespace Foxhound
         }
 
         // Where the layer keeps its caches unless told otherwise (victory-core's default).
-        public static readonly string DefaultCacheDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "victory", "cache");
+        public static readonly string DefaultCacheDir = Path.Combine(Store.Dir, "cache");
 
         // The cache folder chosen in the launcher, if it is still there ("": the default).
         public static string CacheDir(Store s)
@@ -625,17 +643,15 @@ namespace Foxhound
             env["VICTORY_LAUNCHER_KEYS"] = "1";
             if (!File.Exists(ControlSet.FilePath)) new ControlSet().Save();
             env["VICTORY_CONTROLS_FILE"] = ControlSet.FilePath;
-            if (CacheDir(s).Length > 0) env["VICTORY_CACHE_DIR"] = CacheDir(s);
+            string cacheDir = CacheDir(s);
+            env["VICTORY_CACHE_DIR"] = cacheDir.Length > 0 ? cacheDir : DefaultCacheDir;
             string fps = s.Get("fps", "title");
             if (fps == "40") env["VICTORY_FRAME_INTERVAL_MS"] = "25";
             else if (fps == "60") env["VICTORY_FRAME_INTERVAL_MS"] = "16.667";
             // Profiles 2-4: saves and settings in a data folder of their own (issue #11).
             string profile = s.Get("profile", "1");
-            if (profile == "2" || profile == "3" || profile == "4")
-            {
-                env["VICTORY_DATA_DIR"] = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "victory", "data-profile" + profile);
-                env["VICTORY_GAMERTAG"] = "Player " + profile;
-            }
+            env["VICTORY_DATA_DIR"] = Path.Combine(Store.Dir, DataFolder(profile));
+            if (DataFolder(profile) != "data") env["VICTORY_GAMERTAG"] = "Player " + profile;
             if (s.Get("log", "full") == "warn") env["VICTORY_LOG"] = "warn";
             if (Diag(s)) env["VICTORY_RECORD"] = CaptureDir;
             foreach (string raw in s.Get("extra", "").Split('\n'))
@@ -648,6 +664,11 @@ namespace Foxhound
                 env[name.ToUpperInvariant()] = line.Substring(eq + 1).Trim();
             }
             return env;
+        }
+
+        public static string DataFolder(string profile)
+        {
+            return profile == "2" || profile == "3" || profile == "4" ? "data-profile" + profile : "data";
         }
 
         // The title's executable in a folder (or one folder below it); null: none or several.
@@ -1068,7 +1089,7 @@ namespace Foxhound
 
         public LoadingForm()
         {
-            Text = "Foxhound";
+            Text = "Foxgraan-NVIDIA";
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false; MinimizeBox = false; ControlBox = false;
             StartPosition = FormStartPosition.CenterScreen;
@@ -1246,7 +1267,7 @@ namespace Foxhound
 
         public ControlsForm(bool overGame)
         {
-            Text = "Foxhound controls";
+            Text = "Foxgraan-NVIDIA controls";
             FormBorderStyle = FormBorderStyle.FixedDialog; MaximizeBox = false; MinimizeBox = false;
             ShowInTaskbar = false; TopMost = overGame; KeyPreview = true;
             StartPosition = FormStartPosition.CenterParent;
@@ -1368,7 +1389,7 @@ namespace Foxhound
 
         public MenuForm(Store store, Card card)
         {
-            Text = "Foxhound settings";
+            Text = "Foxgraan-NVIDIA settings";
             FormBorderStyle = FormBorderStyle.None;
             ShowInTaskbar = false; TopMost = true; KeyPreview = true;
             StartPosition = FormStartPosition.Manual;
@@ -1418,7 +1439,7 @@ namespace Foxhound
 
         bool Ask(string text)
         {
-            return MessageBox.Show(this, text, "Foxhound", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes;
+            return MessageBox.Show(this, text, "Foxgraan-NVIDIA", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes;
         }
 
         void Count()
@@ -1472,14 +1493,14 @@ namespace Foxhound
                     if (exe != null) { store.Set("game_exe", Path.GetFullPath(exe)); store.Save(); }
                 }
             }
-            Text = "Foxhound";
+            Text = "Foxgraan-NVIDIA";
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
             BackColor = Theme.Back;
             AutoScaleMode = AutoScaleMode.None;
             const int w = 600, x = 28;
-            Label head = Theme.Label("Foxhound", Theme.Head, Theme.Text);
+            Label head = Theme.Label("Foxgraan-NVIDIA", Theme.Head, Theme.Text);
             head.Location = new Point(x, 18);
             Label sub = Theme.Label("Runs your own copy of the title. No game files are included.", Theme.Small, Theme.Dim);
             sub.Location = new Point(x + 2, 56);
@@ -1584,7 +1605,7 @@ namespace Foxhound
             string exe = store.Get("game_exe", "");
             if (exe.Length == 0 || !File.Exists(exe))
             {
-                MessageBox.Show(this, "Welcome.\n\nChoose the folder that holds your own copy of the title (the folder with its .exe). It is asked once.", "Foxhound", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                MessageBox.Show(this, "Welcome.\n\nChoose the folder that holds your own copy of the title (the folder with its .exe). It is asked once.", "Foxgraan-NVIDIA", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 PickGame();
             }
             if (store.Get("shortcut_made", "0") != "1" && File.Exists(store.Get("game_exe", "")))
@@ -1624,7 +1645,7 @@ namespace Foxhound
                         status.Text = "";
                         return;
                     }
-                    if (MessageBox.Show(this, "The title's executable was not found in\n" + d.SelectedPath + "\n(nor one folder below). Choose another folder?", "Foxhound", MessageBoxButtons.RetryCancel, MessageBoxIcon.Warning) != DialogResult.Retry) return;
+                    if (MessageBox.Show(this, "The title's executable was not found in\n" + d.SelectedPath + "\n(nor one folder below). Choose another folder?", "Foxgraan-NVIDIA", MessageBoxButtons.RetryCancel, MessageBoxIcon.Warning) != DialogResult.Retry) return;
                 }
             }
         }
@@ -1686,7 +1707,7 @@ namespace Foxhound
                 string found = InterposerFolder(d.SelectedPath, 3);
                 if (found == null)
                 {
-                    MessageBox.Show(this, "No sl.interposer.dll in that folder or below it.", "Foxhound", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    MessageBox.Show(this, "No sl.interposer.dll in that folder or below it.", "Foxgraan-NVIDIA", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     return;
                 }
                 store.Set("streamline_dir", found);
@@ -1701,11 +1722,11 @@ namespace Foxhound
         {
             try
             {
-                string path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "Foxhound.lnk");
+                string path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "Foxgraan-NVIDIA.lnk");
                 IShellLinkW link = (IShellLinkW)new ShellLinkObject();
                 link.SetPath(Application.ExecutablePath);
                 link.SetWorkingDirectory(here);
-                link.SetDescription("Foxhound launcher");
+                link.SetDescription("Foxgraan-NVIDIA launcher");
                 ((System.Runtime.InteropServices.ComTypes.IPersistFile)link).Save(path, false);
                 return true;
             }
@@ -1723,9 +1744,9 @@ namespace Foxhound
             string exe = store.Get("game_exe", "");
             if (exe.Length == 0 || !File.Exists(exe)) { PickGame(); exe = store.Get("game_exe", ""); if (exe.Length == 0 || !File.Exists(exe)) return; }
             string memory = MemoryCheck.Warning();
-            if (memory != null && MessageBox.Show(this, memory, "Foxhound", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+            if (memory != null && MessageBox.Show(this, memory, "Foxgraan-NVIDIA", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
             bool fetchD3d12 = D3d12Check.Missing(here);
-            if (fetchD3d12 && MessageBox.Show(this, D3d12Check.Question, "Foxhound", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
+            if (fetchD3d12 && MessageBox.Show(this, D3d12Check.Question, "Foxgraan-NVIDIA", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
             {
                 status.Text = "On Windows 10 the game needs Microsoft's Direct3D 12 runtime beside victory.exe.";
                 return;
@@ -1761,6 +1782,9 @@ namespace Foxhound
             try
             {
                 Directory.CreateDirectory(Store.LogDir);
+                Stage("Importing Foxhound data", "Copies compatible local caches and saves on first start.", -1, 0);
+                string dataFolder = Settings.DataFolder(store.Get("profile", "1"));
+                string importResult = FoxhoundImport.Copy(env["VICTORY_CACHE_DIR"], env["VICTORY_DATA_DIR"], dataFolder);
                 if (fetchD3d12)
                 {
                     Stage("Fetching Microsoft's Direct3D 12 runtime", "Windows 10 needs it: about 20 MB from nuget.org, once.", -1, 0);
@@ -1781,7 +1805,7 @@ namespace Foxhound
                 string stampFile = Path.Combine(Store.Dir, "prepared.txt");
                 string before = File.Exists(stampFile) ? File.ReadAllText(stampFile) : "";
                 string prepLog = Path.Combine(Store.LogDir, "prepare.log");
-                File.WriteAllText(prepLog, "");
+                File.WriteAllText(prepLog, importResult + Environment.NewLine);
                 DateTime began = DateTime.Now;
                 if (before != stamp)
                 {
@@ -1901,19 +1925,19 @@ namespace Foxhound
             try
             {
                 // The last 8 logs are kept.
-                string[] old = Directory.GetFiles(Store.LogDir, "foxhound-*.log");
+                string[] old = Directory.GetFiles(Store.LogDir, "foxgraan-nvidia-*.log");
                 Array.Sort(old, StringComparer.Ordinal);
                 for (int n = 0; n < old.Length - 7; n++) { try { File.Delete(old[n]); } catch (IOException) { } }
                 // A capture trigger left by an earlier run (the layer watches the file and does not remove it) would
                 // capture this run's first frame, and a run takes one capture: F2 then did nothing (2026-11-29).
                 try { File.Delete(Path.Combine(Settings.CaptureDir, "go")); } catch (IOException) { } catch (UnauthorizedAccessException) { }
-                logPath = Path.Combine(Store.LogDir, "foxhound-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".log");
+                logPath = Path.Combine(Store.LogDir, "foxgraan-nvidia-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".log");
                 log = new StreamWriter(logPath, false, new UTF8Encoding(false));
                 log.AutoFlush = true;
                 List<string> parts = new List<string>();
                 foreach (KeyValuePair<string, string> p in env) if (p.Key != "VICTORY_GAME_DIR") parts.Add(p.Key + "=" + p.Value);
                 parts.Sort(StringComparer.Ordinal);
-                log.WriteLine("# launcher " + Application.ProductVersion + "; card: " + card.Name + string.Format(" {0:0.#} GB", card.Gb) + "; console=" + console + "; display=" + store.Get("display", "fullscreen") + "; switches: " + string.Join(" ", parts.ToArray()));
+                log.WriteLine("# " + Application.ProductName + " launcher " + Application.ProductVersion + "; card: " + card.Name + string.Format(" {0:0.#} GB", card.Gb) + "; console=" + console + "; display=" + store.Get("display", "fullscreen") + "; switches: " + string.Join(" ", parts.ToArray()));
                 Process p2 = new Process();
                 p2.StartInfo = Info(Victory, "run \"" + exe + "\" --console " + console + " --execute", here, env);
                 StreamWriter w = log;
@@ -2095,11 +2119,11 @@ namespace Foxhound
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             bool first;
-            using (Mutex one = new Mutex(true, "FoxhoundLauncher-7c1e", out first))
+            using (Mutex one = new Mutex(true, "FoxgraanNvidiaLauncher-97da", out first))
             {
                 if (!first)
                 {
-                    MessageBox.Show("Foxhound is running already (press F1 in the game for its settings).", "Foxhound", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    MessageBox.Show("Foxgraan-NVIDIA is running already (press F1 in the game for its settings).", "Foxgraan-NVIDIA", MessageBoxButtons.OK, MessageBoxIcon.Information);
                     return;
                 }
                 Application.Run(new MainForm(args));

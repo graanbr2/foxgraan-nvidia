@@ -1,5 +1,10 @@
-Foxhound (pre-release)
+Foxgraan-NVIDIA (control build)
 ======================
+
+This control build uses the Foxhound v0.8.2 rendering layer. Close the original
+Foxhound before the first run so its saves and pipeline book are settled.
+The launcher copies local saves and compatible shader and pipeline records
+into its own directory on first use. The driver warms up in the new folder.
 
 A compatibility layer that runs one Xbox Series title on Windows.
 No game files are included, and none will be: bring your own copy.
@@ -22,12 +27,12 @@ Windows 11, 1440p, Series X profile, DLSS Quality.
 
 Start
 -----
-1. Unpack the .zip anywhere. Keep Foxhound.exe and victory.exe together.
-2. Start Foxhound.exe. Windows may warn about an unknown publisher (the
+1. Unpack the .zip anywhere. Keep Foxgraan-NVIDIA.exe and victory.exe together.
+2. Start Foxgraan-NVIDIA.exe. Windows may warn about an unknown publisher (the
    programs are not signed): "More info" > "Run anyway". You can build both
    programs yourself from the source instead (see the repository's README).
 3. First start: choose the folder that holds your copy of the title. This is
-   asked once. A shortcut "Foxhound" is put on the desktop.
+   asked once. A shortcut "Foxgraan-NVIDIA" is put on the desktop.
    "Cache folder" (optional): where the translated shaders and compiled
    pipelines are kept (several GB). The default is on drive C:; choose a
    folder on another drive if C: is short of room. They are made again
@@ -76,10 +81,10 @@ Further switches One NAME=value a line; see the repository's README.
 
 Where things are
 ----------------
-Settings   %LOCALAPPDATA%\foxhound\launcher.ini
-Logs       %LOCALAPPDATA%\foxhound\logs   (attach the newest to a bug report)
-Caches     %LOCALAPPDATA%\victory\cache   (shaders and pipelines; safe to delete)
-Saves      %LOCALAPPDATA%\victory\data
-Controls   %LOCALAPPDATA%\foxhound\controls.txt
+Settings   %LOCALAPPDATA%\foxgraan-nvidia\launcher.ini
+Logs       %LOCALAPPDATA%\foxgraan-nvidia\logs   (attach the newest to a bug report)
+Caches     %LOCALAPPDATA%\foxgraan-nvidia\cache   (shaders and pipelines; safe to delete)
+Saves      %LOCALAPPDATA%\foxgraan-nvidia\data
+Controls   %LOCALAPPDATA%\foxgraan-nvidia\controls.txt
 
 Known problems are listed in the release notes and the repository's README.

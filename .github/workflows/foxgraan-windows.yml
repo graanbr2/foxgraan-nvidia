@@ -1,0 +1,43 @@
+name: Foxgraan Windows
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, 'foxgraan-*']
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+      - name: Check the asset policy
+        run: cargo xtask policy
+      - name: Test the Windows workspace
+        run: cargo test --workspace --locked
+      - name: Build and check the launcher and Windows package
+        shell: pwsh
+        run: |
+          & .\scripts\build-launcher.ps1 -Package
+          $folder = 'target\foxgraan-nvidia-windows-x64'
+          $zip = "$folder.zip"
+          & "$folder\victory.exe" --help
+          if ($LASTEXITCODE -ne 0) { throw 'The layer CLI did not start' }
+          $entries = [IO.Compression.ZipFile]::OpenRead((Resolve-Path $zip).Path)
+          try {
+            foreach ($name in @('Foxgraan-NVIDIA.exe', 'victory.exe', 'LICENSE', 'README.txt')) {
+              if (!$entries.GetEntry($name)) { throw "Missing $name from ZIP" }
+            }
+          } finally { $entries.Dispose() }
+          (Get-FileHash $zip -Algorithm SHA256).Hash | Set-Content "$zip.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: foxgraan-nvidia-windows-x64
+          path: |
+            target/foxgraan-nvidia-windows-x64.zip
+            target/foxgraan-nvidia-windows-x64.zip.sha256
+          if-no-files-found: error
