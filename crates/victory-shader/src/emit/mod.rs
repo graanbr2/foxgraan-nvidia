@@ -519,12 +519,22 @@ pub struct UserData {
 /// already translated came out changed (an extra evaluation in each), for
 /// the sake of 9 that did not translate.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
-    match translate_plain(container) {
+    let occlude = shadow_ray_fallback() && lower::intersect::shadow_program(container);
+    lower::intersect::with_shadow_occlusion(occlude, || match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
             lower::with_first_half_pairs(|| translate_plain(container))
         }
         other => other,
-    }
+    })
+}
+
+/// The synthetic shadow test is only used when the structure builder is disabled.
+pub fn shadow_ray_fallback() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_SHADOW_RAY_FALLBACK").is_some_and(|v| v == "1")
+            && std::env::var_os("VICTORY_BVH_BUILDER").is_none_or(|v| v != "1")
+    })
 }
 
 mod water_light_writers;

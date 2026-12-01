@@ -612,6 +612,49 @@ fn the_32_bit_node_test_in_a_host_buffer_matches_the_reference_on_the_card() {
     run(false, Descriptor::Table, u64::from(NODES), true);
 }
 
+#[test]
+fn the_shadow_fallback_only_recognizes_shadow_programs() {
+    use super::lower::intersect::shadow_program;
+    assert!(shadow_program(b"..CS_RaytraceShadows_Mixed_Wrapped.."));
+    assert!(!shadow_program(b"..CS_RayMiss_Wrapped.."));
+    assert!(!shadow_program(b"..CS_ScreenProbes_TraceRays_BVH.."));
+    assert!(!shadow_program(b"..CS_CollisionRaytraced.."));
+}
+
+#[test]
+fn the_shadow_fallback_returns_one_child_and_an_occluding_hit() {
+    use super::lower::intersect::with_shadow_occlusion;
+    let (shader, _) = with_shadow_occlusion(true, || build(true, Descriptor::Table)).unwrap();
+    let mut scene = Scene::new();
+    let node = scene.add([0; 28], 16);
+    let ray = Ray::new([0.0; 3], [1.0, 0.0, 0.0], 100.0);
+    let cases = [Some((node, 4, ray)), Some((node, 0, ray)), Some((node, 6, ray)), None];
+    let data = buffer(&scene, &cases, u64::from(NODES));
+
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let host = Host::new(true).or_else(|_| Host::new(false)).expect("SM 6.6 device");
+    let (root, pso) = host.compute_pipeline(&shader).expect("shadow fallback pipeline");
+    let out = host
+        .dispatch(
+            &root,
+            &pso,
+            &Dispatch {
+                roots: vec![(0, Root::Constants(vec![0; 5]))],
+                views: &[
+                    View::Buffer { data: &data, stride: Stride::Raw },
+                    View::RawUav(4 * THREADS),
+                ],
+                samplers: &[],
+                groups: [1, 1, 1],
+            },
+        )
+        .expect("shadow fallback dispatch");
+    assert_eq!(&out[0][..4], &[8, bvh::NONE, bvh::NONE, bvh::NONE]);
+    assert_eq!(&out[0][4..8], &[100.0f32 * 0.996, 1.0, 0.25, 0.25].map(f32::to_bits));
+    assert_eq!(&out[0][8..12], &bvh::MISS.map(f32::to_bits));
+    assert_eq!(&out[0][12..16], &BEFORE);
+}
+
 /// Where the tests' title memory puts the buffer: past 4 GiB, on 256 bytes.
 const BASE: u64 = 0x12_3456_7800;
 

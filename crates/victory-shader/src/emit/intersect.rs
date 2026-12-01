@@ -29,6 +29,27 @@ use super::{Attr, Bin, Fields, Inst, Lower, Operand, Reg, Term, V, Why, flags, p
 use crate::bvh;
 use crate::resource::BvhNodes;
 
+thread_local! {
+    static SHADOW_OCCLUSION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(in crate::emit) fn shadow_program(container: &[u8]) -> bool {
+    const NAME: &[u8] = b"CS_RaytraceShadows";
+    container.windows(NAME.len()).any(|bytes| bytes == NAME)
+}
+
+/// Keep the selected ray treatment scoped to this shader translation.
+pub(in crate::emit) fn with_shadow_occlusion<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SHADOW_OCCLUSION.set(self.0);
+        }
+    }
+    let _restore = Restore(SHADOW_OCCLUSION.replace(on));
+    f()
+}
+
 #[cfg(test)]
 thread_local! {
     /// The tests' stand-in for title memory ([`Lower::bvh_memory`]): a
@@ -124,6 +145,11 @@ impl<'a> Lower<'a> {
         }
         let pointer = x[0];
         let pointer_high = wide.then(|| x[1]);
+        if SHADOW_OCCLUSION.get() {
+            let extent = self.as_float(x[1 + usize::from(wide)]);
+            self.shadow_node(inst, dst, pointer, extent, guard);
+            return Ok(());
+        }
         let f: Vec<V> = x[1 + usize::from(wide)..]
             .iter()
             .map(|&v| self.as_float(v))
@@ -221,6 +247,34 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::V(dst + k as u8), r, guard);
         }
         Ok(())
+    }
+
+    /// VIctory-NVIDIA #3874: give each shadow ray an occluder when its
+    /// structures are absent so the filter does not spread false lit samples.
+    fn shadow_node(&mut self, inst: &Inst, dst: u8, pointer: V, extent: V, guard: Option<V>) {
+        let c = self.cur;
+        let (k4, k6, k7) = (self.s.m.i32(4), self.s.m.i32(6), self.s.m.i32(7));
+        let kind = self.s.m.bin(c, Bin::And, pointer, k7);
+        let pair = self.s.m.bin(c, Bin::And, pointer, k6);
+        let is_box = self.s.m.cmp(c, pred::EQ, pair, k4);
+        let is_triangle = self.s.m.cmp(c, pred::IULT, kind, k4);
+        // One triangle node past the root. The walk can read its flags
+        // and never treats the pointer as the sentinel for a missed node.
+        let none = self.s.m.i32(bvh::NONE);
+        let boxes = [self.s.m.i32(8), none, none, none];
+        let at = self.s.m.f32(0.996f32.to_bits());
+        let t = self.s.m.bin(c, Bin::Mul, extent, at);
+        let far = self.s.m.f32(1e38f32.to_bits());
+        let near = self.s.m.cmp(c, pred::OLT, t, far);
+        let t = self.s.m.select(c, near, t, far);
+        let [denom, i, j] = [1.0f32, 0.25, 0.25].map(|f| self.s.m.i32(f.to_bits()));
+        let triangle = [self.as_int(t), denom, i, j];
+        for k in 0..4 {
+            let miss = self.s.m.i32(bvh::MISS[k].to_bits());
+            let leaf = self.s.m.select(c, is_triangle, triangle[k], miss);
+            let value = self.s.m.select(c, is_box, boxes[k], leaf);
+            self.write(inst, Reg::V(dst + k as u8), value, guard);
+        }
     }
 
     /// Title memory at `low`/`high` for a node's bytes: the raw view of the

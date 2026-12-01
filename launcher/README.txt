@@ -1,5 +1,5 @@
-Foxgraan-NVIDIA (experimental build)
-===================================
+Foxgraan-NVIDIA (shadow comparison build)
+========================================
 
 This build is based on Foxhound v0.8.2. Close the original Foxhound before
 the first run so its saves and pipeline book are settled.
@@ -94,6 +94,9 @@ time in Further switches. Use the same route for 15–20 minutes.
   Check for missing geometry or effects. Screen passes keep their own budget.
 - VICTORY_AMBIENT_ALPHA_CLAMP=1: compare bright reflections on transparent
   surfaces in the same scene.
+- VICTORY_SHADOW_RAY_FALLBACK=1: on this shadow comparison build, test the
+  replacement shadow test with the ray tracing builder disabled. Compare the
+  same scene with the switch absent. Let each configuration finish warming.
 
 Where things are
 ----------------

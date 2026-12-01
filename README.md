@@ -34,6 +34,13 @@ Test `VICTORY_FG_HEADROOM_MB=1280` first after a run with the same settings
 and warmed cache. Compare the frame-time samples, Streamline VRAM errors and
 texture quality. Record the morning indoor scene for the visual comparison.
 
+On the shadow comparison branch, `VICTORY_SHADOW_RAY_FALLBACK=1` enables an
+adaptation of [VIctory-NVIDIA #3874](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/3874).
+It changes shadow-ray shaders while the structure builder is disabled.
+Compare it on and off in this build with the same save, time of day and
+camera after each configuration has finished warming. Look for the light
+grid in shade and for changes in how shadowed areas look.
+
 A fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer that runs an Xbox Series title
 natively on Windows from files **you** supply. foxhound is tuned for **NVIDIA RTX** GPUs: DLSS Super Resolution and
 DLSS Frame Generation in place of the title's own upscaling, the Series X profile at a native 2560x1440, and fewer
