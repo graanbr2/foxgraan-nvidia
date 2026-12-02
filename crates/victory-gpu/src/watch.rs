@@ -1576,9 +1576,14 @@ fn open_unlocked(block: usize) -> bool {
         unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, old, &mut old) };
         done = false;
     }
-    if done {
-        OPEN_DONE.set(block);
+    if !done {
+        for &other in &others {
+            TOLD.clear(other);
+        }
+        OPENING.clear(block);
+        return false;
     }
+    OPEN_DONE.set(block);
     #[cfg(feature = "diagnostics")]
     let told = others.len();
     // After the protection: who settles it may let the block be guarded again.
@@ -1590,14 +1595,12 @@ fn open_unlocked(block: usize) -> bool {
     #[cfg(feature = "diagnostics")]
     {
         tally(8, at.elapsed().as_nanos() as u64);
-        if done {
-            let ns = began.elapsed().as_nanos() as u64;
-            FAULTS[3].fetch_add(1, Relaxed);
-            FAULTS[4].fetch_add(ns, Relaxed);
-            crate::faultbook::note(crate::faultbook::What::Unlocked, block, told, ns);
-        }
+        let ns = began.elapsed().as_nanos() as u64;
+        FAULTS[3].fetch_add(1, Relaxed);
+        FAULTS[4].fetch_add(ns, Relaxed);
+        crate::faultbook::note(crate::faultbook::What::Unlocked, block, told, ns);
     }
-    done
+    true
 }
 
 /// Brings into the guards' notes the blocks faults opened without their lock
@@ -2755,6 +2758,9 @@ fn protect_alias(g: &mut Guards, block: usize) -> bool {
         tally(8, started.elapsed().as_nanos() as u64);
     }
     if done && matches!(old, PAGE_READWRITE | PAGE_READONLY) {
+        if reopen_if_opening(block) {
+            return false;
+        }
         g.protected.insert(block);
         #[cfg(feature = "diagnostics")]
         crate::faultbook::note(crate::faultbook::What::Alias, block, 0, 0);
@@ -2767,6 +2773,21 @@ fn protect_alias(g: &mut Guards, block: usize) -> bool {
     }
     PROTECTED.clear(block);
     false
+}
+
+/// If `open_unlocked` began opening `block` after `PROTECTED` was set and
+/// before `VirtualProtect(..., PAGE_READONLY)` completed, restores write access
+/// so `settle` does not leave the block read-only while `PROTECTED` is clear.
+fn reopen_if_opening(block: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+    if !OPENING.any(block, block + 1) {
+        return false;
+    }
+    let mut old = 0;
+    // SAFETY: `block` was just made `PAGE_READONLY` by `protect_alias` or `protect_here`.
+    unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) };
+    PROTECTED.clear(block);
+    true
 }
 
 /// [`protect`] for one range, without the other views of its pages.
@@ -2814,6 +2835,15 @@ fn protect_here(g: &mut Guards, from: usize, to: usize) {
     let in_books = |block: usize| soft.iter().any(|&(at, n)| at <= block * BLOCK && (block + 1) * BLOCK <= at + n);
     if soft.is_empty() && set(from, to) {
         note(g, from, to);
+        if OPENING.any(from, to) {
+            for block in from..to {
+                if reopen_if_opening(block) {
+                    g.protected.remove(block);
+                    g.clean.remove(block);
+                    PUBLISHED.clear(block);
+                }
+            }
+        }
         return;
     }
     let mut uncommitted_until = from;
@@ -2825,7 +2855,9 @@ fn protect_here(g: &mut Guards, from: usize, to: usize) {
         }
         // (Not one question a block of a region that is not there.)
         if block >= uncommitted_until && set(block, block + 1) {
-            note(g, block, block + 1);
+            if !reopen_if_opening(block) {
+                note(g, block, block + 1);
+            }
             continue;
         }
         PROTECTED.clear(block);
@@ -3340,6 +3372,8 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
     crate::texback::remapped(at, len);
+    // (`VICTORY_STREAM_BOUND`: a texture whose memory was mapped anew ends no stream.)
+    crate::texture::live_freed(at, len);
     open(&mut title_memory_changed(at, len), at, at.saturating_add(len));
 }
 
@@ -3350,6 +3384,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
     crate::texback::remapped(at, len);
+    crate::texture::live_freed(at, len);
     let mut g = title_memory_changed(at, len);
     if CHANGING.get().0 && len != 0 {
         CHANGING.set((true, true));
@@ -3374,6 +3409,16 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
     crate::shadow::write_combined_freed(at, len);
+    // (`VICTORY_STREAM_BOUND`: textures whose memory went end no stream; a
+    // whole allocation, no length, to the end found before it goes.)
+    if crate::shadow::stream_bound() {
+        let n = if len != 0 { len } else { allocation_end(at, at).saturating_sub(at) };
+        crate::texture::live_freed(at, n);
+    }
+    // (With no length, the allocation's end found before it goes: read-only
+    // intervals of neighbouring allocations were merged when noted.)
+    let whole = len == 0 && crate::shadow::gpu_readonly_noted();
+    crate::shadow::gpu_readonly_freed(at, if whole { allocation_end(at, at) - at } else { len });
     let mut g = guards();
     let first = at / BLOCK;
     let noted = [g.protected.range(first..).next(), g.absent.range(first..).next(), g.foreign.range(first..).next().copied()];
@@ -5313,6 +5358,27 @@ mod tests {
         assert!(!writable(two) && !writable(one));
         assert_eq!(guard(one, one + BLOCK), Some(Vec::new()));
         assert_eq!(guard(two, two + BLOCK), Some(Vec::new()));
+        drop_views(section, &[one, two], BLOCK);
+    }
+
+    /// A block that an unlocked fault begins opening while `protect_here` is
+    /// guarding it is restored to read-write and left out of `g.protected` and
+    /// `PROTECTED`, so `settle` cannot leave it read-only with `PROTECTED` clear.
+    #[test]
+    fn protect_here_restores_block_when_opening_races() {
+        let _one = crate::watch::test_books::one_at_a_time();
+        let (section, one, two) = two_views(BLOCK);
+        let b = one / BLOCK;
+        assert!(!OPENING.swap_on(b));
+        {
+            let mut g = guards();
+            protect_here(&mut g, b, b + 1);
+            assert!(!g.protected.contains(b));
+            assert!(!g.clean.contains(b));
+        }
+        assert!(writable(one));
+        assert!(!PROTECTED.any(b, b + 1));
+        OPENING.clear(b);
         drop_views(section, &[one, two], BLOCK);
     }
 

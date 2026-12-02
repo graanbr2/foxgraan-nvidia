@@ -100,6 +100,9 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
 
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
     match memory {
+        // Reclaim only empty blocks past the existing reuse grace period.
+        // Live views and allocations with GPU work in flight keep their blocks.
+        Some([budget, used, ..]) if budget != 0 && u128::from(used) * 100 >= u128::from(budget) * 95 => 0,
         Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
         _ => SPARE,
     }
@@ -1074,6 +1077,10 @@ mod tests {
     fn empty_blocks_stay_while_the_card_has_room() {
         assert_eq!(spares(Some([100, 84, 0, 0]), true), SPARE_KEPT);
         assert_eq!(spares(Some([100, 85, 0, 0]), true), SPARE);
+        assert_eq!(spares(Some([100, 94, 0, 0]), true), SPARE);
+        assert_eq!(spares(Some([100, 95, 0, 0]), true), 0);
+        assert_eq!(spares(Some([100, 100, 0, 0]), false), 0);
+        assert_eq!(spares(Some([0, 0, 0, 0]), true), SPARE);
         assert_eq!(spares(Some([100, 10, 0, 0]), false), SPARE);
         assert_eq!(spares(None, true), SPARE);
     }

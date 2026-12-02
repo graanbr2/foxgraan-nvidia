@@ -966,6 +966,9 @@ pub(crate) static HEAP_TEXTURES_QUEUE: [AtomicU64; 6] = [const { AtomicU64::new(
 /// the ones whose first page was not there (asked by the first page alone,
 /// as before, they counted as not there at all).
 pub(crate) static HEAP_TEXTURES_PARTLY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Since the last line: textures uploaded in part whose views were made to
+/// begin at their first whole level (`crate::resource::partly_clamp`).
+pub(crate) static PARTLY_CLAMPED: AtomicU64 = AtomicU64::new(0);
 
 /// Microseconds the pass over textures picked by index spent, since the
 /// last 5-second line, on: looks again at slots uploaded whole (a
@@ -1194,7 +1197,8 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
             .and_then(|v| v.parse::<u64>().ok())
             .map_or(u64::MAX, |mb| mb << 20)
     });
-    let shadow = crate::shadow::find(address, 1)?;
+    // (`VICTORY_STREAM_BOUND`: a shader resource view up to the next texture.)
+    let shadow = if srv { crate::shadow::find_stream(address)? } else { crate::shadow::find(address, 1)? };
     let len = shadow
         .left(address)
         .min(if srv { limit } else { 1 << 16 });
@@ -2340,7 +2344,7 @@ impl State {
             if writes {
                 #[cfg(feature = "diagnostics")]
                 crate::host::wide_write(a, len, pipeline);
-                s.gpu_writes(list, a, len);
+                s.shader_writes(list, a, len);
             }
         };
         if !crate::pipeline::host::bounded_root_srvs() {
@@ -2454,7 +2458,7 @@ impl State {
             }
             index
         } else {
-            let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
+            let shadow = address.and_then(|a| crate::shadow::find_stream(a).map(|s| (a, s)));
             let Some(index) = host.dynamic(1).or_else(|| {
                 crate::host::settle_for_fence();
                 host.dynamic(1)
@@ -3464,6 +3468,7 @@ impl State {
                 }
             }
             let mut partly = None;
+            let mut whole_from = None;
             let mut there = None;
             // The view the slot holds now, read once for the looks below.
             let held = rest(1, || heap.handle(index).and_then(crate::descriptor::view));
@@ -3493,6 +3498,12 @@ impl State {
                         HEAP_TEXTURES_PARTLY[2].fetch_add(1, Ordering::Relaxed);
                     }
                     partly = Some(mapped);
+                }
+                if crate::resource::partly_clamp() {
+                    whole_from = Some(partly.map_or(0, |mapped| {
+                        let level = crate::resource::first_whole_level(resource, first, mapped);
+                        if level > first { level } else { 0 }
+                    }));
                 }
             }
             // A texture object the host renders to or writes holds the
@@ -3647,6 +3658,17 @@ impl State {
                 tells.tell(index, write, Told::Done(None));
                 continue;
             }
+            let view_level = whole_from.filter(|&level| crate::resource::shown_whole_from(resource) != level);
+            let publish_level = |list: &crate::host::HostList| {
+                if let (Some(level), Some(handle)) = (view_level, heap.handle(index))
+                    && crate::resource::show_whole_from(resource, level)
+                {
+                    if level > 0 {
+                        PARTLY_CLAMPED.fetch_add(1, Ordering::Relaxed);
+                    }
+                    host.texture_slot_flip(list, index, handle);
+                }
+            };
             // A texture that has a staging buffer now is one draws read
             // through a table: they upload it, and check it at every
             // submission that samples it.
@@ -3658,6 +3680,7 @@ impl State {
             };
             let same = !tabled && timed(2, || crate::texture::unchanged(resource, first));
             if same {
+                publish_level(list);
                 HEAP_TEXTURES_SAME.fetch_add(1, Ordering::Relaxed);
                 outcome(slot_outcome::SAME);
                 if let (Some(sync), Some(key), Some(handle)) = (sync.as_deref_mut(), bake_key, heap.handle(index)) {
@@ -3693,7 +3716,7 @@ impl State {
             }
             // The first upload of a texture no list has used: on a queue of
             // its own, and the slot shows it as soon as that has run.
-            let ahead = if late && !tabled && texture.is_some_and(crate::pool::fresh) {
+            let ahead = if late && !tabled && view_level.is_none() && texture.is_some_and(crate::pool::fresh) {
                 rest(3, || {
                     crate::texture::ahead::take(resource, first, there.filter(|_| partly.is_none()).unwrap_or(u64::MAX))
                 })
@@ -3788,6 +3811,9 @@ impl State {
             if again.is_some() {
                 HEAP_TEXTURES_PARTLY[1].fetch_add(1, Ordering::Relaxed);
             }
+            // Defer the view change with the successful upload. A denied staging
+            // allocation must leave both the existing view and the retry intact.
+            publish_level(list);
             if tabled {
                 // Nothing was staged here, so nothing is counted or spent,
                 // and the staging buffer stays: taking it away made the
@@ -4102,12 +4128,65 @@ impl State {
                 entry(ResourceType::Srv, at)
             }
         };
+        let frame_depth = |target_only: bool| {
+            // In the opening's cutscenes the miss program's own places hold no depth of
+            // the picture (its usual place a 1x1 texture; run loops1: no stand-in for 80 s,
+            // reflections of the bright sky in dark rooms and on eyes). The picture's
+            // depth is still in the frame's table, at a place this program does not read
+            // (capture haze2: place 752 of table 0, the depth plane of the depth-stencil
+            // target; place 448 its stencil plane). So: every place of that table, the
+            // depth-stencil target's depth plane first, then any 32-bit depth of that size.
+            use windows::Win32::Graphics::Dxgi::Common::{
+                DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R32_TYPELESS,
+                DXGI_FORMAT_R32G8X24_TYPELESS,
+            };
+            let (w, h) = image.as_ref().map(|(d, _)| (d.Width, d.Height))?;
+            let Some(Root::Table(table)) = self.roots_ref(true).first() else { return None };
+            let start = match self.ambient_tables.iter().find(|m| m.0 == 0) {
+                Some(m) => m.1,
+                None => self.user_value(true, 0, RootType::Table, 0),
+            };
+            let mut plain = None;
+            for offset in (0..1600u32).step_by(8) {
+                let Some(view) = crate::descriptor::view(table + u64::from(offset) * 4) else { continue };
+                if stencil_view(Some(view.clone())) {
+                    continue;
+                }
+                let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+                let View::Shader(resource, _) = view else { continue };
+                let Some(host) = crate::resource::host_resource(resource as This) else { continue };
+                // SAFETY: a live resource.
+                let d = unsafe { host.GetDesc() };
+                let fits = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                    && d.Width.abs_diff(w * 2) <= 1
+                    && u64::from(d.Height).abs_diff(u64::from(h) * 2) <= 1;
+                if !fits {
+                    continue;
+                }
+                let found = (d, heap.gpu_handle((start + offset * 4) / 32));
+                match d.Format {
+                    DXGI_FORMAT_R32G8X24_TYPELESS | DXGI_FORMAT_D32_FLOAT_S8X24_UINT => {
+                        static WIDE: AtomicU64 = AtomicU64::new(0);
+                        if WIDE.fetch_add(1, Ordering::Relaxed) == 0 {
+                            tracing::info!(offset, "reflections stand-in: the picture's depth taken from the frame's table, a place the miss program does not read (counted once)");
+                        }
+                        return Some(found);
+                    }
+                    DXGI_FORMAT_R32_TYPELESS | DXGI_FORMAT_D32_FLOAT if plain.is_none() => plain = Some(found),
+                    _ => {}
+                }
+            }
+            if target_only { None } else { plain }
+        };
         let depth = match role {
             Role::Resolve => usual_depth(DEPTH).or_else(|| {
                 let size = image.as_ref().map(|(d, _)| (d.Width, d.Height));
                 scan(ResourceType::Srv, &|d| depth_like(d) && size == Some((d.Width, d.Height)))
             }),
-            Role::Miss => usual_depth(MISS_DEPTH)
+            Role::Miss => crate::ambient::miss_frame_depth()
+                .then(|| frame_depth(true))
+                .flatten()
+                .or_else(|| usual_depth(MISS_DEPTH))
                 .filter(|(d, _)| {
                     image.as_ref().is_some_and(|(i, _)| {
                         d.Width.abs_diff(i.Width * 2) <= 1 && u64::from(d.Height).abs_diff(u64::from(i.Height) * 2) <= 1
@@ -4136,56 +4215,7 @@ impl State {
                         })
                 })
             })
-            .or_else(|| {
-                // In the opening's cutscenes the miss program's own places hold no depth of
-                // the picture (its usual place a 1x1 texture; run loops1: no stand-in for 80 s,
-                // reflections of the bright sky in dark rooms and on eyes). The picture's
-                // depth is still in the frame's table, at a place this program does not read
-                // (capture haze2: place 752 of table 0, the depth plane of the depth-stencil
-                // target; place 448 its stencil plane). So: every place of that table, the
-                // depth-stencil target's depth plane first, then any 32-bit depth of that size.
-                use windows::Win32::Graphics::Dxgi::Common::{
-                    DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R32_TYPELESS,
-                    DXGI_FORMAT_R32G8X24_TYPELESS,
-                };
-                let (w, h) = image.as_ref().map(|(d, _)| (d.Width, d.Height))?;
-                let Some(Root::Table(table)) = self.roots_ref(true).first() else { return None };
-                let start = match self.ambient_tables.iter().find(|m| m.0 == 0) {
-                    Some(m) => m.1,
-                    None => self.user_value(true, 0, RootType::Table, 0),
-                };
-                let mut plain = None;
-                for offset in (0..1600u32).step_by(8) {
-                    let Some(view) = crate::descriptor::view(table + u64::from(offset) * 4) else { continue };
-                    if stencil_view(Some(view.clone())) {
-                        continue;
-                    }
-                    let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
-                    let View::Shader(resource, _) = view else { continue };
-                    let Some(host) = crate::resource::host_resource(resource as This) else { continue };
-                    // SAFETY: a live resource.
-                    let d = unsafe { host.GetDesc() };
-                    let fits = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
-                        && d.Width.abs_diff(w * 2) <= 1
-                        && u64::from(d.Height).abs_diff(u64::from(h) * 2) <= 1;
-                    if !fits {
-                        continue;
-                    }
-                    let found = (d, heap.gpu_handle((start + offset * 4) / 32));
-                    match d.Format {
-                        DXGI_FORMAT_R32G8X24_TYPELESS | DXGI_FORMAT_D32_FLOAT_S8X24_UINT => {
-                            static WIDE: AtomicU64 = AtomicU64::new(0);
-                            if WIDE.fetch_add(1, Ordering::Relaxed) == 0 {
-                                tracing::info!(offset, "reflections stand-in: the picture's depth taken from the frame's table, a place the miss program does not read (counted once)");
-                            }
-                            return Some(found);
-                        }
-                        DXGI_FORMAT_R32_TYPELESS | DXGI_FORMAT_D32_FLOAT if plain.is_none() => plain = Some(found),
-                        _ => {}
-                    }
-                }
-                plain
-            }),
+            .or_else(|| frame_depth(false)),
             Role::Radiance | Role::Air => image,
         };
         let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
@@ -5961,7 +5991,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             if STORES.get() || !write_skip() {
                 #[cfg(feature = "diagnostics")]
                 crate::host::wide_write(address, len, 0);
-                shadow.gpu_writes(list, address, len);
+                shadow.shader_writes(list, address, len);
             } else {
                 #[cfg(feature = "diagnostics")]
                 {

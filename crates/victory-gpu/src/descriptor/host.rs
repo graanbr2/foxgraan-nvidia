@@ -1347,8 +1347,60 @@ impl TextureQueue {
     /// title's recording threads, whose every descriptor copy notes its slot
     /// here, waited that long behind it (run timeline, 2026-11-26).
     fn collect_due_and_census(&self, frame: u64, due: &mut Due) -> [u64; 6] {
-        let mut c = [self.entries.len() as u64, 0, 0, 0, 0, 0];
-        for e in &self.entries {
+        scan_due(&self.entries, frame, due, |index| self.checked.get(&index).copied(), None)
+    }
+
+    /// The queue's entries, copied into `into` (for a scan without the lock, [`queue_snapshot`]).
+    fn copy_entries(&self, into: &mut Vec<Entry>) {
+        into.clear();
+        into.extend_from_slice(&self.entries);
+    }
+
+    /// The [`Checked`] record of slot `index`, if it has one.
+    fn checked_record(&self, index: u32) -> Option<Checked> {
+        self.checked.get(&index).copied()
+    }
+}
+
+/// Whether the pass scans a copy of the queue's entries without its lock
+/// (`VICTORY_QUEUE_SNAPSHOT=1`; off). Under the lock the pass took every queued
+/// slot's entry and the records of the due ones looked at again; the title's
+/// threads that queue or take out slots waited behind it (another lineage's
+/// notes put that lock's waits at 6-10 times the views'). With the switch the
+/// lock is held for a copy of the entries (32 bytes each) and, again briefly,
+/// for the records of the due slots that have one. What is taken is what was
+/// queued when copied: a slot written after that is handed out with its older
+/// write, and what the pass tells of it is not taken for the newer one (the
+/// queue matches writes, [`TextureQueue::note_served`]).
+fn queue_snapshot() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_QUEUE_SNAPSHOT").is_some_and(|v| v == "1"))
+}
+
+/// The records of the slots [`scan_due`] deferred (`wanted`: their place in `due.again`, their
+/// slot), from `checked`, in the order the scan met them.
+fn fill_checked(due: &mut Due, wanted: &[(u32, u32)], mut checked: impl FnMut(u32) -> Option<Checked>) {
+    for &(pos, index) in wanted {
+        if let Some(record) = checked(index) {
+            due.again[pos as usize].2 = due.checked.len() as u32;
+            due.checked.push(record);
+        }
+    }
+}
+
+/// The slots of `entries` due at `frame` into `due` (in their order), and the
+/// queue's counts ([`TextureQueue::census`]); `checked` gives a slot's
+/// [`Checked`] record for those looked at again.
+fn scan_due(
+    entries: &[Entry],
+    frame: u64,
+    due: &mut Due,
+    mut checked: impl FnMut(u32) -> Option<Checked>,
+    mut defer: Option<&mut Vec<(u32, u32)>>,
+) -> [u64; 6] {
+    {
+        let mut c = [entries.len() as u64, 0, 0, 0, 0, 0];
+        for e in entries {
             let mapped = e.flags & FLAG_MAPPED != 0;
             let again = e.flags & FLAG_CHECKED != 0;
             if mapped {
@@ -1365,11 +1417,16 @@ impl TextureQueue {
                 }
                 if e.looks > 0 || mapped {
                     // (Only these can wait for a look again: `recheck`
-                    // leaves a look, `partly` some bytes mapped.)
-                    let checked_pos = if again {
-                        if let Some(&checked) = self.checked.get(&e.index) {
+                    // leaves a look, `partly` some bytes mapped; and slots
+                    // given up as streamed out go first when they come back.)
+                    let checked_pos = if again && let Some(defer) = defer.as_deref_mut() {
+                        // (Asked later: its place in `due.again` and its slot.)
+                        defer.push((due.again.len() as u32, e.index));
+                        NO_CHECKED
+                    } else if again {
+                        if let Some(record) = checked(e.index) {
                             let pos = due.checked.len() as u32;
-                            due.checked.push(checked);
+                            due.checked.push(record);
                             pos
                         } else {
                             NO_CHECKED
@@ -1385,7 +1442,9 @@ impl TextureQueue {
         }
         c
     }
+}
 
+impl TextureQueue {
     #[cfg(test)]
     fn due_and_census(&self, frame: u64) -> (Due, [u64; 6]) {
         let mut due = Due::default();
@@ -2690,7 +2749,23 @@ impl HostHeap {
         }
         let hints = self.due_hints.each_ref().map(|h| h.load(Ordering::Relaxed));
         let mut due = Due::with_capacity(hints[0], hints[1], hints[2]);
-        let census = {
+        let census = if queue_snapshot() {
+            thread_local! {
+                static ENTRIES: std::cell::RefCell<Vec<Entry>> = const { std::cell::RefCell::new(Vec::new()) };
+            }
+            ENTRIES.with_borrow_mut(|entries| {
+                self.queue(super::queue_site::DUE).copy_entries(entries);
+                // The due slots looked at again: their records in one more take of the lock, in
+                // the order the scan met them (as the scan under the lock takes them).
+                let mut wanted: Vec<(u32, u32)> = Vec::new();
+                let census = scan_due(entries, frame, &mut due, |_| None, Some(&mut wanted));
+                if !wanted.is_empty() {
+                    let textures = self.queue(super::queue_site::DUE);
+                    fill_checked(&mut due, &wanted, |index| textures.checked_record(index));
+                }
+                census
+            })
+        } else {
             let textures = self.queue(super::queue_site::DUE);
             textures.collect_due_and_census(frame, &mut due)
         };
@@ -5559,9 +5634,10 @@ fn make_twinned(
                 // and has memory, if the title's view starts before it (a
                 // level without memory reads zeros: a black texture). The
                 // title's own view mostly starts there already.
-                if let Some(first) = crate::resource::first_shown(resource)
-                    && first > 0
-                {
+                // And a texture not all mapped yet is shown from its first
+                // whole level (`crate::resource::show_whole_from`).
+                let first = crate::resource::first_shown(resource).unwrap_or(0).max(crate::resource::shown_whole_from(resource));
+                if first > 0 {
                     // SAFETY: a live resource.
                     let own = unsafe { texture.GetDesc() };
                     // The texture's own view (the title gave none): all of it.
@@ -5578,7 +5654,9 @@ fn make_twinned(
                             },
                         },
                     };
-                    crate::tiles::show_from(desc.get_or_insert(whole), first, u32::from(own.MipLevels));
+                    // (In the title's levels: a host copy that begins at a later
+                    // level has that many fewer, and is counted from below.)
+                    crate::tiles::show_from(desc.get_or_insert(whole), first, u32::from(own.MipLevels) + copy.base);
                 }
                 if copy.base > 0
                     && let Some(desc) = &mut desc
@@ -8191,5 +8269,44 @@ mod audit_regressions {
             !order.iter().any(|&(i, _)| i == 0),
             "shared bulk mirror left slot 0 queued: {order:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod queue_snapshot_tests {
+    use super::*;
+
+    fn entry(index: u32, due: u64, written: u64, looks: u8, flags: u8) -> Entry {
+        Entry { due, written, write: u64::from(index) * 10, index, looks, flags }
+    }
+
+    /// The scan the pass makes under the lock, and the one without it (records asked after,
+    /// in order), give the same slots, records and counts.
+    #[test]
+    fn the_scan_of_a_copy_gives_what_the_scan_under_the_lock_gives() {
+        let entries = vec![
+            entry(1, 5, 1, 0, 0),
+            entry(2, 9, 2, 1, FLAG_CHECKED),
+            entry(3, 3, 3, 2, FLAG_CHECKED),
+            entry(4, 4, 1, 0, FLAG_MAPPED),
+            entry(5, 1, 0, 0, FLAG_SOON),
+            entry(6, 2, 2, 1, FLAG_CHECKED),
+            entry(7, 6, 6, 0, 0),
+            entry(8, 2, 1, 3, 0),
+        ];
+        // Records for some of the slots looked at again (6 has none).
+        let records: std::collections::HashMap<u32, Checked> = [(2, (0x100, 64, 7, 1, 2)), (3, (0x200, 128, 9, 2, 1))].into_iter().collect();
+        for frame in [0, 3, 5, 10] {
+            let mut locked = Due::default();
+            let c1 = scan_due(&entries, frame, &mut locked, |i| records.get(&i).copied(), None);
+            let mut copied = Due::default();
+            let mut wanted = Vec::new();
+            let c2 = scan_due(&entries, frame, &mut copied, |_| None, Some(&mut wanted));
+            fill_checked(&mut copied, &wanted, |i| records.get(&i).copied());
+            assert_eq!(c1, c2, "counts at frame {frame}");
+            assert_eq!(locked.again, copied.again, "again at frame {frame}");
+            assert_eq!(locked.fresh, copied.fresh, "fresh at frame {frame}");
+            assert_eq!(locked.checked, copied.checked, "records at frame {frame}");
+        }
     }
 }

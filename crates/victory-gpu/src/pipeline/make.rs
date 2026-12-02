@@ -42,6 +42,7 @@ pub(crate) struct Pending {
     /// whether a draw or dispatch has requested it yet.
     key: String,
     used: AtomicBool,
+    last_diagnostic_mark: AtomicU64,
     /// A pass over the screen ([`GraphicsState::screen_pass`]) or a confirmed
     /// opening-scene / bake producer that must never sit behind cold RT shaders.
     screen: bool,
@@ -154,6 +155,7 @@ impl Pending {
             completion: Completion::default(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
+            last_diagnostic_mark: AtomicU64::new(0),
         }
     }
 
@@ -181,7 +183,6 @@ impl Pending {
 /// "being made"; `None` if it has one. (A pipeline left out is never made:
 /// it was counted as "being made" in every frame, some 630 indirect
 /// ray-tracing resolves a frame in gameplay, while no pipeline was queued.)
-#[cfg(feature = "diagnostics")]
 pub(crate) fn missing(p: &Pending) -> Option<String> {
     if let Some(why) = p.left_out {
         return Some(format!("left out on purpose: {why}"));
@@ -274,6 +275,38 @@ fn screens_first() -> bool {
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
 
+/// Only report individual unexpected drops in the short interval after F8.
+/// Each pipeline is named once per mark and the total output is bounded.
+static MARK_UNTIL: AtomicU64 = AtomicU64::new(0);
+static DROP_MARK: Mutex<(u64, u32)> = Mutex::new((0, 0));
+
+pub(super) fn mark_drops(mark: u64) {
+    let mut state = DROP_MARK.lock().unwrap_or_else(|e| e.into_inner());
+    *state = (mark, 48);
+    MARK_UNTIL.store(crate::frame::current().saturating_add(36), Ordering::Release);
+}
+
+fn marked_drop(p: &Pending) {
+    let end = MARK_UNTIL.load(Ordering::Acquire);
+    if end == 0 {
+        return;
+    }
+    let frame = crate::frame::current();
+    if frame > end {
+        return;
+    }
+    let mut state = DROP_MARK.lock().unwrap_or_else(|e| e.into_inner());
+    if state.1 == 0 || p.last_diagnostic_mark.swap(state.0, Ordering::Relaxed) == state.0 {
+        return;
+    }
+    let mark = state.0;
+    state.1 -= 1;
+    drop(state);
+    if let Some(reason) = missing(p) {
+        tracing::warn!(mark, frame, pipeline = %p.key(), shaders = ?p.shaders, %reason, "pipeline dropped near an F8 mark");
+    }
+}
+
 /// Draws and dispatches (direct and indirect) asked of a pipeline left out on
 /// purpose ([`left_out`]), since the last [`take_left_out`].
 static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
@@ -304,7 +337,11 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         start(p, REQUESTED);
         wait(p, crate::frame::current());
     }
-    p.made.get()?.as_ref()
+    let made = p.made.get().and_then(Option::as_ref);
+    if made.is_none() {
+        marked_drop(p);
+    }
+    made
 }
 
 /// Makes `p` on this thread if it is not made yet (waiting for a worker

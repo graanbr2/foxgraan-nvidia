@@ -367,16 +367,18 @@ pub(crate) fn ordered(pieces: &[Piece]) -> Vec<(usize, usize, usize)> {
     let mut order: Vec<usize> = (0..pieces.len()).collect();
     order.sort_by_key(|&i| pieces[i].1 / BLOCK);
     let mut out: Vec<(usize, usize, usize)> = Vec::with_capacity(order.len());
+    let mut sorted = Vec::new();
     for group in order.chunk_by(|&a, &b| pieces[a].1 / BLOCK == pieces[b].1 / BLOCK) {
         let alone = group.len() > 1 && group.iter().all(|&i| pieces[i].0 == pieces[group[0]].0);
         if !alone {
             out.extend(group.iter().map(|&i| (i, pieces[i].1, pieces[i].2)));
             continue;
         }
-        let mut sorted = group.to_vec();
+        sorted.clear();
+        sorted.extend_from_slice(group);
         sorted.sort_by_key(|&i| pieces[i].1);
         let begun = out.len();
-        for i in sorted {
+        for &i in &sorted {
             let (_, at, len) = pieces[i];
             match out[begun..].last_mut() {
                 Some(last) if at <= last.1 + last.2 => {
@@ -392,13 +394,20 @@ pub(crate) fn ordered(pieces: &[Piece]) -> Vec<(usize, usize, usize)> {
 }
 
 /// Pieces (title address, bytes; in [`ordered`]'s order) as jobs: runs of
-/// about [`JOB`] bytes that end where a block ends.
+/// at least [`JOB`] bytes, scaled to the landing pool and split between blocks.
 pub(crate) fn jobs(pieces: &[(usize, usize)]) -> Vec<std::ops::Range<usize>> {
+    let workers = threads();
+    let target = if workers == 1 {
+        usize::MAX
+    } else {
+        let bytes = pieces.iter().fold(0usize, |total, &(_, len)| total.saturating_add(len));
+        (bytes / (workers * 2)).max(JOB)
+    };
     let mut out: Vec<std::ops::Range<usize>> = Vec::new();
     let (mut from, mut bytes) = (0, 0);
     for (i, &(at, len)) in pieces.iter().enumerate() {
         let new_block = i == 0 || pieces[i - 1].0 / BLOCK != at / BLOCK;
-        if bytes >= JOB && new_block {
+        if bytes >= target && new_block {
             out.push(from..i);
             (from, bytes) = (i, 0);
         }

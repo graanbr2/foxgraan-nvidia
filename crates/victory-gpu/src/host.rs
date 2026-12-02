@@ -2786,6 +2786,63 @@ impl CardPlan {
             }
         }
     }
+
+    /// With `VICTORY_GPU_RO_CHECK=1`: a warning for each piece the compare
+    /// found changed that overlaps title memory with a read-only GPU
+    /// protection (shaders should not have written it, so leaving such
+    /// memory out of declared writes would lose nothing).
+    ///
+    /// With `VICTORY_GPU_RO_GUARD=1` (and the skip): the same look at the
+    /// ranges it kept whole, and a changed piece in read-only memory turns
+    /// the skip off for the run (`shadow::gpu_ro_guard_trip`, one warning).
+    fn gpu_readonly_found(&self, differs: &[u32]) {
+        if !crate::shadow::gpu_ro_looked_at() {
+            return;
+        }
+        let checking = crate::shadow::gpu_ro_check();
+        static WARNED: AtomicU64 = AtomicU64::new(0);
+        for r in self.ranges.iter().filter(|r| !r.picked && r.compared) {
+            let (base, len) = r.shadow.span();
+            for p in 0..r.span.pieces {
+                if !differs.get((r.at + p) as usize).is_some_and(|&d| torn::flagged(d)) {
+                    continue;
+                }
+                let (from, to) = r.shadow.card_piece(&r.span, p);
+                let at = base + from as u64;
+                let n = (to - from) as u64;
+                if crate::shadow::overlaps_gpu_readonly(at, n) {
+                    if !checking {
+                        // Only a piece wholly in read-only memory trips the guard (only a range kept
+                        // whole declares one); a straddling piece is counted.
+                        if !crate::shadow::within_gpu_readonly(at, n) {
+                            crate::shadow::gpu_ro_guard_straddle();
+                            continue;
+                        }
+                        if crate::shadow::gpu_ro_guard_trip() {
+                            tracing::warn!(
+                                piece = format_args!("{at:#x}..{:#x}", at + n),
+                                declared = format_args!("{:#x}..{:#x}", r.declared.0, r.declared.1),
+                                copy = format_args!("{base:#x}+{len:#x}"),
+                                "VICTORY_GPU_RO_GUARD: a range kept whole changed in memory with a read-only GPU protection: \
+                                 the skip of such memory is off for the rest of the run"
+                            );
+                        }
+                        return;
+                    }
+                    let hit = WARNED.fetch_add(1, Ordering::Relaxed) + 1;
+                    if hit <= 16 || hit.is_power_of_two() {
+                        tracing::warn!(
+                            hit,
+                            piece = format_args!("{at:#x}..{:#x}", at + n),
+                            declared = format_args!("{:#x}..{:#x}", r.declared.0, r.declared.1),
+                            copy = format_args!("{base:#x}+{len:#x}"),
+                            "VICTORY_GPU_RO_CHECK: the compare found changed bytes in memory with a read-only GPU protection"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// What a submission does for copies in the card's memory.
@@ -4665,6 +4722,7 @@ pub(crate) mod awake;
 mod card_steps;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod indirects;
+mod mark;
 #[cfg(feature = "diagnostics")]
 mod panel;
 mod place;
@@ -4748,10 +4806,12 @@ mod late_tests {
 ///
 /// Joined, the same bytes move: [`continues`] joins only copies whose
 /// ranges, taken together, do not overlap, and nothing is recorded between
-/// two steps that follow each other. What differs: a page that is not
-/// mapped now fails the joined copy as a whole (it then goes page by page,
-/// zeros for what cannot be read, as a single copy does), where before
-/// only the copy that held it did.
+/// two steps that follow each other. At submission adjacent copies also join
+/// across lists ([`Batch::join_copy`]), but a list with prelude uploads has
+/// the pending one made before its uploads read title memory. What differs:
+/// a page that is not mapped now fails the joined copy as a whole (it then
+/// goes page by page, zeros for what cannot be read, as a single copy does),
+/// where before only the copy that held it did.
 fn join_copies() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_JOIN_COPIES").is_some_and(|v| v == "1"))
@@ -4760,6 +4820,8 @@ fn join_copies() -> bool {
 /// Since the last frame-rate line: title buffer copies recorded, and those
 /// that continue the one before ([`join_copies`]).
 static COPIES_JOINED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// Copies made one with the pending copy of an earlier list at submission ([`Batch::join_copy`]).
+static COPIES_JOINED_ACROSS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Whether the copy `next` (destination, source, bytes) goes on exactly
 /// where `last` ended, source and destination both, and the two as one do
@@ -5852,6 +5914,7 @@ impl Host {
             let mut seen = std::collections::HashSet::new();
             for &(plan, behind) in plans {
                 plan.picked_found(differs);
+                plan.gpu_readonly_found(differs);
                 let flags: Vec<(usize, u32, bool)> = plan
                     .ranges
                     .iter()
@@ -6259,6 +6322,7 @@ impl Host {
         let mut pieces: Vec<(usize, usize, usize, u64)> = Vec::new();
         let mut total = 0u64;
         plan.picked_found(differs);
+        plan.gpu_readonly_found(differs);
         for (i, r) in plan.ranges.iter().enumerate().filter(|(_, r)| !r.picked) {
             for p in 0..r.span.pieces {
                 if r.compared && !torn::flagged(differs[(r.at + p) as usize]) {
@@ -7056,7 +7120,13 @@ impl Host {
         }
         stage.next("submit: the lists' steps");
         for list in runs {
+            batch.list_number += 1;
             list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
+            // Its uploads read title memory: the pending copy is made first (a copy of a later
+            // list may not join it then).
+            if list.has_prelude_uploads.load(Ordering::Relaxed) {
+                batch.flush_copy();
+            }
             firsts.push(lists.len());
             // (None unless `VICTORY_PRELUDE_UPLOADS=1`.)
             let uploads = list.prelude_uploads(&mut batch);
@@ -9082,34 +9152,37 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         let (mut copies, mut refreshes, mut refreshed) = (0u64, 0u64, 0u64);
         for (i, step) in self.deferred().copies.iter().enumerate() {
-            if matches!(step, Step::Copy(..) | Step::Fill(..)) && taken(i) {
+            // A copy waits in the batch for the next step (`VICTORY_JOIN_COPIES=1`: the next copy,
+            // of this list or a later one, that continues it joins it); any other step makes it
+            // first ([`Batch::flush_copy`]).
+            if let &Step::Copy(dst, src, len) = step {
+                if taken(i) {
+                    batch.flush_copy();
+                    continue;
+                }
+                #[cfg(feature = "diagnostics")]
+                {
+                    copies += 1;
+                }
+                bytes += len as u64;
+                if join_copies() && batch.join_copy((dst, src, len)) {
+                    continue;
+                }
+                batch.flush_copy();
+                batch.fill();
+                batch.title_written();
+                batch.copy = Some(((dst, src, len), batch.list_number));
+                if !join_copies() {
+                    batch.flush_copy();
+                }
+                continue;
+            }
+            batch.flush_copy();
+            if matches!(step, Step::Fill(..)) && taken(i) {
                 continue;
             }
             let (started, copied) = match step {
-                &Step::Copy(dst, src, len) => {
-                    let started = std::time::Instant::now();
-                    #[cfg(feature = "diagnostics")]
-                    {
-                        copies += 1;
-                    }
-                    batch.fill();
-                    batch.title_written();
-                    // Into a heap's records: the rounds asked for earlier
-                    // did not see it (`crate::heap_marks`).
-                    if crate::heap_marks::on() && crate::descriptor::in_shader_heap(dst, len) {
-                        crate::heap_marks::prep_wrote();
-                    }
-                    crate::port::copied(dst, src, len);
-                    copy_mapped(dst as *mut u8, src as *const u8, len, true);
-                    // With the submission's one asking: the journal learns it.
-                    crate::watch::wrote(dst, len);
-                    // What the card holds there may be another value although
-                    // ours did not change.
-                    if send::own() {
-                        crate::shadow::send_copied(dst, len);
-                    }
-                    (started, len)
-                }
+                Step::Copy(..) => unreachable!("handled above"),
                 &Step::Fill(dst, src, len, _) => {
                     #[cfg(feature = "diagnostics")]
                     {
@@ -9590,6 +9663,11 @@ struct Batch {
     placed: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, Vec<u8>)>,
     /// Fills not done yet (destination, source, bytes): [`wide_fills`].
     fills: Vec<(usize, usize, usize)>,
+    /// One copy (destination, source, bytes) waiting for the next step, with the number of the
+    /// list it began in ([`Batch::join_copy`], [`Batch::flush_copy`]).
+    copy: Option<((usize, usize, usize), u64)>,
+    /// The submission's list being run, counted from 1.
+    list_number: u64,
     /// Copies (by address) brought up to date ahead of the steps, and the
     /// range (from, to) ([`Batch::refresh_ahead`]).
     ahead: ByCopy<(usize, usize)>,
@@ -9836,6 +9914,8 @@ impl Batch {
 
     /// Emptied (the room kept) for the thread's next submission.
     fn give_back(mut self) {
+        self.flush_copy();
+        self.list_number = 0;
         self.refreshes.clear();
         self.index.clear();
         self.textures.clear();
@@ -10158,8 +10238,48 @@ impl Batch {
         SPLIT[9].fetch_add(ns, Ordering::Relaxed);
     }
 
+    /// Joins `next` to the pending copy when it continues it ([`continues`]); a copy of a later
+    /// list counted so (`COPIES_JOINED_ACROSS`).
+    fn join_copy(&mut self, next: (usize, usize, usize)) -> bool {
+        let Some((last, began)) = self.copy.as_mut() else {
+            return false;
+        };
+        if !continues(*last, next) {
+            return false;
+        }
+        last.2 += next.2;
+        if *began != self.list_number {
+            COPIES_JOINED_ACROSS.fetch_add(1, Ordering::Relaxed);
+        }
+        true
+    }
+
+    /// Makes the pending copy, with what a copy step did, once for its whole range.
+    fn flush_copy(&mut self) {
+        let Some(((dst, src, len), _)) = self.copy.take() else {
+            return;
+        };
+        let started = std::time::Instant::now();
+        // Into a heap's records: the rounds asked for earlier did not see it (`crate::heap_marks`).
+        if crate::heap_marks::on() && crate::descriptor::in_shader_heap(dst, len) {
+            crate::heap_marks::prep_wrote();
+        }
+        crate::port::copied(dst, src, len);
+        copy_mapped(dst as *mut u8, src as *const u8, len, true);
+        // With the submission's one asking: the journal learns it.
+        crate::watch::wrote(dst, len);
+        // What the card holds there may be another value although ours did not change.
+        if send::own() {
+            crate::shadow::send_copied(dst, len);
+        }
+        let took = started.elapsed();
+        PREPARING[0].fetch_add(took.as_micros() as u64, Ordering::Relaxed);
+        SPLIT[7].fetch_add(took.as_nanos() as u64, Ordering::Relaxed);
+    }
+
     /// The fills noted are done.
     fn fill(&mut self) {
+        self.flush_copy();
         // Below this many the threads cost more than they save.
         const FEW: usize = 96;
         const PART: usize = 64;
@@ -11008,6 +11128,27 @@ impl Meter {
                     if rehash_runs() { "on" } else { "off" }
                 );
             }
+            let ro_left = crate::shadow::GPU_RO_LEFT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
+            if ro_left > 0.0 {
+                tracing::info!(
+                    "{ro_left:.1} MB per frame declared written by shaders in memory with a read-only GPU protection, left out (VICTORY_GPU_RO_SKIP)"
+                );
+            }
+            // `VICTORY_GPU_RO_GUARD`, once a minute: that it ran, and whether it tripped.
+            if crate::shadow::gpu_ro_guard() {
+                static AT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+                let mut at = AT.lock().unwrap_or_else(|e| e.into_inner());
+                if at.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(60)) {
+                    *at = Some(std::time::Instant::now());
+                    let [seen, kept, trips, straddles] = crate::shadow::GUARD_STATS.each_ref().map(|a| a.load(Ordering::Relaxed));
+                    tracing::info!(
+                        "the read-only skip's guard since the start (VICTORY_GPU_RO_GUARD): {seen} declared ranges touching read-only \
+                         memory, {kept} of them kept whole and checked, tripped {trips} times (the skip is {} now); straddles changed: \
+                         {straddles} (pieces partly read-only that changed: no trip)",
+                        if trips > 0 { "off" } else { "on" }
+                    );
+                }
+            }
         }
         {
             let [own, asking, still, all] =
@@ -11041,10 +11182,11 @@ impl Meter {
         }
         {
             let [copies, joined] = [0, 1].map(|i| COPIES_JOINED[i].swap(0, Ordering::Relaxed) as f64 / frames);
+            let across = COPIES_JOINED_ACROSS.swap(0, Ordering::Relaxed) as f64 / frames;
             if copies > 0.0 {
                 tracing::info!(
                     "title buffer copies recorded per frame: {copies:.0}, of them {joined:.0} continue the one before \
-                     (VICTORY_JOIN_COPIES=1 makes those one copy with it: now {})",
+                     (VICTORY_JOIN_COPIES=1 makes those one copy with it: now {}); joined with an earlier list's: {across:.0}",
                     if join_copies() { "on" } else { "off" }
                 );
             }
@@ -11084,12 +11226,13 @@ impl Meter {
                      waiting to be looked at again; since the start: {} slots found uploaded already by \
                      the draws that read them through tables, {} writes of tables' slots (due some frames later), {} slots taken out \
                      as read through a table, {parts} uploads of textures not all mapped ({tails} of them without their first page), \
-                     {same} looks that found no more mapped; {} slots made stale by a newer view of other memory there, \
+                     {same} looks that found no more mapped, {} partial mip clamps; {} slots made stale by a newer view of other memory there, \
                      {} ranges of memory mapped, unmapped or written under texture views ({} dropped), {} slots made due by them, \
                      {} made slots found unmapped and made null",
                     crate::draw::HEAP_TEXTURES_TABLED.load(Ordering::Relaxed),
                     crate::descriptor::host::TABLED_WRITES[0].load(Ordering::Relaxed),
                     crate::descriptor::host::TABLED_WRITES[1].load(Ordering::Relaxed),
+                    crate::draw::PARTLY_CLAMPED.load(Ordering::Relaxed),
                     crate::descriptor::host::STALE[0].load(Ordering::Relaxed),
                     crate::descriptor::host::STALE[1].load(Ordering::Relaxed),
                     crate::descriptor::host::STALE[2].load(Ordering::Relaxed),
@@ -11637,6 +11780,19 @@ impl Host {
             } else {
                 crate::capture::probe(&self.device, list, texture)
             };
+            // F8: a mark, the picture of what is shown and a line in the log (`mark`).
+            let marked = if mark::pressed() {
+                if composed {
+                    list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    let taken = mark::take(&self.device, list, &back, frame);
+                    list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                    taken
+                } else {
+                    mark::take(&self.device, list, texture, frame)
+                }
+            } else {
+                None
+            };
             #[cfg(feature = "diagnostics")]
             let watched = if composed {
                 None
@@ -11688,6 +11844,9 @@ impl Host {
                     0
                 }
             };
+            if let Some(taken) = marked {
+                mark::sent(taken, flown, frame);
+            }
             #[cfg(feature = "diagnostics")]
             if let Some(taken) = watched {
                 crate::popwatch::sent(taken, flown, frame);
@@ -13430,3 +13589,33 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     }
 }
 
+#[cfg(test)]
+mod batch_copy_tests {
+    use super::*;
+
+    #[test]
+    fn a_copy_that_continues_the_pending_one_joins_it_and_a_later_lists_counts() {
+        let mut batch = Batch::default();
+        assert!(!batch.join_copy((100, 200, 16)), "nothing pending");
+        batch.list_number = 1;
+        batch.copy = Some(((100, 200, 16), 1));
+        assert!(batch.join_copy((116, 216, 32)));
+        assert_eq!(batch.copy, Some(((100, 200, 48), 1)));
+        let before = COPIES_JOINED_ACROSS.load(Ordering::Relaxed);
+        batch.list_number = 2;
+        assert!(batch.join_copy((148, 248, 8)));
+        assert_eq!(batch.copy, Some(((100, 200, 56), 1)));
+        assert!(COPIES_JOINED_ACROSS.load(Ordering::Relaxed) > before, "joined across lists, counted");
+    }
+
+    #[test]
+    fn a_gap_or_an_overlap_keeps_the_pending_copy_as_it_is() {
+        let mut batch = Batch { copy: Some(((100, 200, 16), 1)), ..Default::default() };
+        assert!(!batch.join_copy((120, 220, 16)), "a gap");
+        assert_eq!(batch.copy, Some(((100, 200, 16), 1)));
+        // Contiguous, but the joined source and destination would overlap.
+        let mut batch = Batch { copy: Some(((100, 110, 8), 1)), ..Default::default() };
+        assert!(!batch.join_copy((108, 118, 8)), "an overlap");
+        assert_eq!(batch.copy, Some(((100, 110, 8), 1)));
+    }
+}

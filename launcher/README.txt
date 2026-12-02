@@ -1,7 +1,7 @@
 Foxgraan-NVIDIA (experimental memory and shader build)
 ====================================================
 
-This build is based on Foxhound v0.8.2. Close the original Foxhound before
+This build backports changes from Foxhound v0.8.3 into the existing launcher. Close the original Foxhound before
 the first run so its saves and pipeline book are settled.
 The launcher copies local saves and compatible shader and pipeline records
 into its own directory on first use. The driver warms up in the new folder.
@@ -98,11 +98,38 @@ when there is room and fewer under pressure. Live resources retain the same
 retirement checks. Shader translations use a new cache fingerprint. Keep the
 cache folder so the pipeline catalogue can drive the first warm-up.
 
+For the vehicle geometry check, press F8 once with the hood visible, walk
+straight towards the truck, then press F8 if it disappears. F8 marks the game
+log and attempts to save a half-size screenshot under the marks folder. The
+layer names unexpected pipeline drops around each mark. The same package
+also fixes a class of skipped indirect mesh draws and links mesh and pixel
+shaders that otherwise exceed the Direct3D 12 mesh output limit.
+
+This build groups compatible copies across command lists, skips readbacks of
+GPU read-only ranges with a sampled guard, and reclaims eligible empty texture
+blocks near the DXGI budget. It adapts Cool Fox's landing batch sizing and
+sort scratch reuse and fixes a race in unlocked write-fault handling.
+SandBar's narrower mesh-stream view bounds and the partial texture mip clamp
+are optional switches. This build keeps the previous texture queue defaults
+after reports of corruption in Foxhound v0.8.3. For the main test leave
+Further switches blank unless your installation needs an existing setting.
+Native ray tracing remains experimental upstream and stays off here.
+
 Optional visual comparison on the same build: add VICTORY_AMBIENT_CLEAN=1
 in Further switches and restart. This tries to suppress stale lighting tiles
 on nearby surfaces. Remove the line to restore the original ambient estimate.
 
 Optional comparisons in Further switches, one per run:
+
+- VICTORY_AMBIENT_MISS_DEPTH=frame: try the frame depth plane for the
+  reflection estimate. Compare bright grain on glass and floors.
+- VICTORY_QUEUE_SNAPSHOT=1: scan a snapshot outside the texture queue lock.
+  Optional after reports of corruption with the 0.8.3 streaming defaults.
+
+- VICTORY_STREAM_BOUND=1: bound mesh root views against adjacent title
+  textures. Check geometry and mirrored bytes if you enable it.
+- VICTORY_PARTLY_CLAMP=1: prefer complete mip levels on partially streamed
+  textures. Check for black textures and visible texture transitions.
 
 - VICTORY_REFRESH_INDEX=0: visit each previously written page for a covered
   range, with the original checks. This is for comparing the same build.
@@ -119,6 +146,7 @@ Optional comparisons in Further switches, one per run:
 Where things are
 ----------------
 Settings   %LOCALAPPDATA%\foxgraan-nvidia\launcher.ini
+Marks      %LOCALAPPDATA%\foxgraan-nvidia\marks
 Logs       %LOCALAPPDATA%\foxgraan-nvidia\logs   (attach the newest to a bug report)
 Caches     %LOCALAPPDATA%\foxgraan-nvidia\cache   (shaders and pipelines; safe to delete)
 Saves      %LOCALAPPDATA%\foxgraan-nvidia\data

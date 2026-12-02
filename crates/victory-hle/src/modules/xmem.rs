@@ -61,6 +61,31 @@ const PAGES_64K: u32 = PAGES_2M | PAGES_64K_BIT;
 /// adds GPU access bits (0x800-0x40000). Write-combining and uncached are
 /// dropped too: our GPU side reads this memory through the CPU.
 const HOST_PROTECTION: u32 = 0x1ff;
+/// The console's GPU protections (as in `winnt.h`) that let shaders read
+/// pages but not write them, and those that let them write. (Not
+/// `PAGE_GRAPHICS_NOACCESS`, 0x800: placeholder reservations carry it before
+/// their parts are replaced.)
+const PAGE_GRAPHICS_READONLY: u32 = 0x1000;
+const PAGE_GRAPHICS_READWRITE: u32 = 0x2000;
+const PAGE_GRAPHICS_EXECUTE: u32 = 0x4000;
+const PAGE_GRAPHICS_EXECUTE_READ: u32 = 0x8000;
+const PAGE_GRAPHICS_EXECUTE_READWRITE: u32 = 0x1_0000;
+const PAGE_GRAPHICS_RO: u32 = PAGE_GRAPHICS_READONLY | PAGE_GRAPHICS_EXECUTE | PAGE_GRAPHICS_EXECUTE_READ;
+const PAGE_GRAPHICS_RW: u32 = PAGE_GRAPHICS_READWRITE | PAGE_GRAPHICS_EXECUTE_READWRITE;
+
+/// Tells the GPU side the GPU protection the title asked `[at, at + size)`
+/// to have (`VICTORY_GPU_RO_SKIP`): shaders cannot write read-only pages, so
+/// what they are declared to write leaves them out.
+fn note_gpu_protection(at: usize, size: usize, asked: u32) {
+    if at == 0 || size == 0 {
+        return;
+    }
+    if asked & PAGE_GRAPHICS_RO != 0 && asked & PAGE_GRAPHICS_RW == 0 {
+        victory_gpu::title_memory_gpu_readonly(at, size);
+    } else if asked & PAGE_GRAPHICS_RW != 0 {
+        victory_gpu::title_memory_gpu_writable(at, size);
+    }
+}
 /// XMem flags of memory both processors reach: all of ours.
 const GRAPHICS: u64 = 3;
 /// XMem flag bit of 32-bit graphics memory.
@@ -118,7 +143,12 @@ pub extern "system" fn XMemVirtualAlloc(
     let placeholder = kind & PAGES_64K == PAGES_64K && kind & MEM_COMMIT == 0;
     if placeholder {
         if kind & MEM_REPLACE_PLACEHOLDER != 0 {
-            // Part of a placeholder the title split: it stays one.
+            // Part of a placeholder the title split: it stays one. Its GPU
+            // protection is noted all the same: the parts of one reservation
+            // may differ in it.
+            if !base.is_null() && victory_gpu::gpu_readonly_noted() {
+                note_gpu_protection(base as usize, size, asked);
+            }
             return base;
         }
         protect = PAGE_NOACCESS;
@@ -187,6 +217,14 @@ pub extern "system" fn XMemVirtualAlloc(
     // Write-combined: memory the title's CPU writes and does not read.
     if !at.is_null() && asked & 0x400 != 0 {
         victory_gpu::title_memory_write_combined(at as usize, size);
+    }
+    if !at.is_null() && victory_gpu::gpu_readonly_noted() {
+        // A new reservation: whatever was noted of the addresses before (a
+        // split reservation let go as a whole) is gone.
+        if constrained {
+            victory_gpu::title_memory_gpu_writable(at as usize, size);
+        }
+        note_gpu_protection(at as usize, size, asked);
     }
     // (the game asks for its 32-bit heap with kind 0x42000,
     // without the 64 KiB page bits: not `placeholder` above, though the host
@@ -2772,10 +2810,37 @@ extern "system" fn title_virtual_query(address: *const c_void, out: *mut MEMORY_
 
 /// The title's own `VirtualProtect`, as [`title_virtual_query`].
 extern "system" fn title_virtual_protect(address: *const c_void, size: usize, protect: u32, old: *mut u32) -> BOOL {
-    use windows_sys::Win32::System::Memory::VirtualProtect;
+    use windows_sys::Win32::System::Memory::{VirtualProtect, VirtualQuery};
     materialize_for(address as usize, size, Touch::TitleCall);
-    // SAFETY: the title's own arguments.
-    unsafe { VirtualProtect(address, size, protect, old) }
+    if !victory_gpu::gpu_readonly_noted() {
+        // SAFETY: the title's own arguments.
+        return unsafe { VirtualProtect(address, size, protect, old) };
+    }
+    // The console's GPU bits are no host CPU protection, and Windows refuses
+    // a value with them: the CPU part alone goes to the host. A change of the
+    // GPU bits alone leaves the CPU's as it is.
+    // (PAGE_NOCACHE and PAGE_WRITECOMBINE are the host's too, and go with
+    // the CPU part.)
+    const HOST_MODIFIERS: u32 = 0x200 | 0x400;
+    let cpu = protect & (HOST_PROTECTION | HOST_MODIFIERS);
+    let ok = if protect & HOST_PROTECTION != 0 {
+        // SAFETY: the title's own arguments, without the console's bits.
+        unsafe { VirtualProtect(address, size, cpu, old) }
+    } else {
+        if !old.is_null() {
+            // SAFETY: plain data the query fills in.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: our own process and a sized structure.
+            if unsafe { VirtualQuery(address, &mut info, size_of_val(&info)) } != 0 {
+                // SAFETY: checked non-null; the protection it had stays.
+                unsafe { *old = info.Protect };
+            }
+        }
+        1
+    };
+    // The GPU part stands whether or not the CPU's changed.
+    note_gpu_protection(address as usize, size, protect);
+    ok
 }
 
 pub(crate) fn module() -> HleModule {
