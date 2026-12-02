@@ -8289,7 +8289,7 @@ mod queue_snapshot_tests {
             entry(2, 9, 2, 1, FLAG_CHECKED),
             entry(3, 3, 3, 2, FLAG_CHECKED),
             entry(4, 4, 1, 0, FLAG_MAPPED),
-            entry(5, 1, 0, 0, FLAG_SOON),
+            entry(5, 1, 0, 0, 0),
             entry(6, 2, 2, 1, FLAG_CHECKED),
             entry(7, 6, 6, 0, 0),
             entry(8, 2, 1, 3, 0),

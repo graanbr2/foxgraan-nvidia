@@ -5366,7 +5366,6 @@ mod tests {
     /// `PROTECTED`, so `settle` cannot leave it read-only with `PROTECTED` clear.
     #[test]
     fn protect_here_restores_block_when_opening_races() {
-        let _one = crate::watch::test_books::one_at_a_time();
         let (section, one, two) = two_views(BLOCK);
         let b = one / BLOCK;
         assert!(!OPENING.swap_on(b));
