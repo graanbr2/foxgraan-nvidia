@@ -1301,6 +1301,12 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     inputs.extend(tags.iter_mut().map(|t| std::ptr::from_ref(&t.base)));
     // SAFETY: an open command list; inputs that live through the call.
     let code = unsafe { (sl.evaluate_feature)(abi::FEATURE_DLSS, token, inputs.as_ptr(), inputs.len() as u32, list) };
+    use crate::dlss_budget::Evaluation;
+    crate::dlss_budget::observe(match code {
+        0 => Evaluation::Success,
+        OUT_OF_VIDEO_MEMORY => Evaluation::OutOfMemory,
+        _ => Evaluation::OtherFailure,
+    });
     if code != 0 {
         if code == OUT_OF_VIDEO_MEMORY {
             SR_VRAM_FAILURES.fetch_add(1, Relaxed);

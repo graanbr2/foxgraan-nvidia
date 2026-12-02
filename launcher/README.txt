@@ -91,6 +91,13 @@ The memory snapshot runs with or without DLSS. It includes pool capacity,
 reusable space and space waiting to be reused. These figures overlap with
 other memory counters and should be compared separately.
 
+DLSS Super Resolution now keeps a reserve against the actual local usage.
+If repeated out-of-VRAM errors occur, the reserve grows in bounded steps
+while eligible cold texture allocations retire. Successful evaluations
+restore that reserve gradually. The game log records both reserve changes
+and the first successful evaluation after a failure streak. For comparison,
+VICTORY_DLSS_SHED=0 restores the previous SR budgeting behavior.
+
 At 1440p on detected 12 GiB RTX 50 cards, new texture allocations are packed
 into fuller blocks. VICTORY_POOL_PACK=0 restores first-fit allocation. On
 32 GiB hosts, the two host texture pools retain at most two empty blocks each

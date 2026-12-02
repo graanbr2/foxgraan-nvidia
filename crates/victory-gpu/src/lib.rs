@@ -33,6 +33,8 @@ pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
 mod draw;
+#[cfg(any(windows, test))]
+mod dlss_budget;
 pub mod dxgi;
 #[cfg(windows)]
 mod external;

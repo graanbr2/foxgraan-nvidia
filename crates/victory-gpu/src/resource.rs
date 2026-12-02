@@ -1910,7 +1910,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     // count as none: `crate::tiles`.)
     let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
     if let Some([budget, used, ..]) = memory
-        && let Some(limit) = framegen_room_line(budget)
+        && let Some(limit) = upscaler_room_line(budget)
         && used >= limit
     {
         return false;
@@ -2099,6 +2099,7 @@ pub(crate) fn log_graphics_memory() {
     let Some([own, shared]) = host.video_memory_groups() else { return };
     let [local_budget, local_used, ..] = own;
     let [nonlocal_budget, nonlocal_used, ..] = shared;
+    let texture_budget = crate::host::vram_budget_cap().map_or(local_budget, |cap| cap.min(local_budget));
     let textures = KINDS[1].load(Relaxed);
     let ram = crate::residency::memory_sample();
     let [pc_pool, staging_pool] = crate::pool::host_bytes();
@@ -2107,7 +2108,9 @@ pub(crate) fn log_graphics_memory() {
         local_use_mib = local_used >> 20,
         nonlocal_budget_mib = nonlocal_budget >> 20,
         nonlocal_use_mib = nonlocal_used >> 20,
-        texture_queue_line_mib = room_line(crate::host::vram_budget_cap().map_or(local_budget, |cap| cap.min(local_budget))) >> 20,
+        texture_queue_line_mib = room_line(texture_budget) >> 20,
+        upscaler_raw_line_mib = ?upscaler_room_line(texture_budget).map(|line| line >> 20),
+        dlss_reserve_added_mib = crate::dlss_budget::reduction() >> 20,
         game_filled_textures_mib = (textures + crate::tiles::given_total()) >> 20,
         render_targets_and_twins_mib = HOST_TEXTURES[1].load(Relaxed).saturating_sub(textures) >> 20,
         texture_staging_mib = crate::texture::live_staging_bytes() >> 20,
@@ -2182,27 +2185,32 @@ pub(crate) fn room_line(budget: u64) -> u64 {
     } else {
         line_for(budget)
     };
-    framegen_room_line(budget).map_or(original, |limit| original.min(limit))
+    upscaler_room_line(budget).map_or(original, |limit| original.min(limit))
 }
 
-/// Optional minimum raw headroom for Frame Generation. Free space inside a texture
-/// pool is still charged to the process and cannot be used by Streamline.
+/// Raw resident memory ceiling with the upscaler's reserved space.
 #[cfg(windows)]
-fn framegen_room_line(budget: u64) -> Option<u64> {
+pub(crate) fn upscaler_room_line(budget: u64) -> Option<u64> {
     static HEADROOM: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    if !crate::streamline::framegen_requested() {
-        return None;
-    }
-    let reserve = (*HEADROOM.get_or_init(|| {
-        std::env::var("VICTORY_FG_HEADROOM_MB")
-            .ok()?
-            .trim()
-            .parse::<u64>()
-            .ok()
-            .filter(|&mib| mib > 0)
-            .map(|mib| mib.saturating_mul(1 << 20))
-    }))?;
-    Some(budget.saturating_sub(reserve.min(budget / 4)))
+    let fg = if crate::streamline::framegen_requested() {
+        *HEADROOM.get_or_init(|| {
+            std::env::var("VICTORY_FG_HEADROOM_MB")
+                .ok()?
+                .trim()
+                .parse::<u64>()
+                .ok()
+                .filter(|&mib| mib > 0)
+                .map(|mib| mib.saturating_mul(1 << 20))
+        })
+    } else {
+        None
+    };
+    crate::dlss_budget::raw_line(
+        budget,
+        crate::streamline::upscaling() && crate::dlss_budget::enabled(),
+        fg,
+        crate::dlss_budget::reduction(),
+    )
 }
 
 /// The budget less what is left free for the host's own needs that are
@@ -2480,8 +2488,17 @@ pub(crate) fn let_go_idle() {
     static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let keep = *KEEP
         .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
-    let (idle_ms, most) = match memory {
-        Some([budget, used, ..]) if keep => {
+    let recovery_target = |[budget, used, ..]: [u64; 4]| {
+        upscaler_room_line(budget).filter(|&line| used > line && crate::dlss_budget::reduction() > 0)
+    };
+    let (idle_ms, most) = match memory.map(|sample| (sample, recovery_target(sample))) {
+        Some(([budget, used, ..], Some(target))) => {
+            // Release unused copies behind their normal lifetime checks.
+            // Bound the work per sweep while the heap retirements catch up.
+            let (idle, _) = crate::host::vram_keep_below(budget, used, target);
+            (idle, used.saturating_sub(target).min(128 << 20))
+        }
+        Some(([budget, used, ..], _)) if keep => {
             let used = used.saturating_sub(crate::pool::texture_room())
                 + crate::shadow::card_room_kept()
                 + targets_room_kept();

@@ -10212,7 +10212,7 @@ impl Batch {
                 });
             }
         }
-        let due: Vec<_> = written_spans(touches.drain(..))
+        let mut due: Vec<_> = written_spans(touches.drain(..))
             .into_iter()
             .filter_map(|(key, from, to)| Some((copies.get(&key)?.clone(), from, to)))
             .collect();
@@ -10224,11 +10224,15 @@ impl Batch {
         }
         let started = std::time::Instant::now();
         let before = PREPARING[0].load(Ordering::Relaxed);
+        // As in the ordinary refresh batches, a single journal read filters
+        // the ranges that have no changes before we dispatch the updates.
+        if !due.is_empty() {
+            let journal = crate::watch::read_journal();
+            due.retain(|(shadow, from, to)| !shadow.nothing_new_in(&journal, *from, *to - *from));
+        }
         crate::shadow::wide_each(due.len(), move |i| {
             let (shadow, from, to) = &due[i];
-            if !shadow.nothing_new(*from, *to - *from) {
-                Self::update(shadow, *from, *to);
-            }
+            Self::update(shadow, *from, *to);
         });
         // The time counted is the time it took, not the threads' sum.
         let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);

@@ -76,7 +76,10 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     let pressure = crate::residency::pressured();
     let critical = crate::residency::critical_commit();
     let limited = crate::residency::limited_host_ram();
-    let limit = spares(memory, crate::host::keep_freed() && !pressure);
+    let upscaler_tight = memory.is_some_and(|[budget, used, ..]| {
+        crate::resource::upscaler_room_line(budget).is_some_and(|limit| used >= limit)
+    });
+    let limit = if upscaler_tight { 0 } else { spares(memory, crate::host::keep_freed() && !pressure) };
     SPARES.store(limit, Ordering::Relaxed);
     let tick = now();
     // A full pool can become idle while another subsystem needs the VRAM.
