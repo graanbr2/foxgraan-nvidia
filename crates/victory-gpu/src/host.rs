@@ -10109,8 +10109,14 @@ impl Batch {
     /// Before the steps of `runs` ([`ahead_of_writes`]); copies and fills
     /// that `taken` names are not done on the CPU.
     fn refresh_ahead(&mut self, runs: &[&HostList], taken: impl Fn(&HostList, usize) -> bool) {
+        // The submission thread reuses the bookkeeping from its last batch.
+        // Bound the retained scratch so a streaming peak cannot pin it.
+        const TOUCH_SCRATCH_BYTES: usize = 2 << 20;
+        thread_local! {
+            static TOUCH_SCRATCH: std::cell::Cell<Vec<Touch>> = const { std::cell::Cell::new(Vec::new()) };
+        }
         let mut copies: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = ByCopy::default();
-        let mut touches = Vec::new();
+        let mut touches = TOUCH_SCRATCH.take();
         'steps: for list in runs {
             for (i, step) in list.deferred().copies.iter().enumerate() {
                 touches.push(match step {
@@ -10126,10 +10132,13 @@ impl Batch {
                 });
             }
         }
-        let due: Vec<_> = written_spans(touches.into_iter())
+        let due: Vec<_> = written_spans(touches.drain(..))
             .into_iter()
             .filter_map(|(key, from, to)| Some((copies.get(&key)?.clone(), from, to)))
             .collect();
+        if touches.capacity() <= TOUCH_SCRATCH_BYTES / size_of::<Touch>() {
+            TOUCH_SCRATCH.set(touches);
+        }
         for (shadow, from, to) in &due {
             self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
         }

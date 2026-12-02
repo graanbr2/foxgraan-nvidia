@@ -1435,8 +1435,8 @@ fn own_bits_on() -> bool {
 /// What the translator was told of the host, for a cache's key: the widest
 /// wave, the view heap's limit, where the raw twins of its views start, and
 /// what it writes for the console's own hardware.
-pub fn host_settings() -> [u32; 4] {
-    [host_max_wave(), super::shader::view_heap_limit(), super::shader::raw_views(), host_rdna()]
+pub fn host_settings() -> [u32; 5] {
+    [host_max_wave(), super::shader::view_heap_limit(), super::shader::raw_views(), host_rdna(), u32::from(host_nvidia())]
 }
 
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1453,6 +1453,20 @@ static HOST_NVIDIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 /// ([`super::host_float`]: its forms were checked on such a card only).
 pub fn set_host_nvidia(on: bool) {
     HOST_NVIDIA.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_NVIDIA: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether to use NVIDIA-specific shader workarounds on the selected adapter.
+pub fn host_nvidia() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_NVIDIA.get() {
+        return on;
+    }
+    HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 #[cfg(test)]
@@ -5975,6 +5989,8 @@ impl<'a> Lower<'a> {
         }
         let at = self.begin_guarded(guard);
         let r = match rmw {
+            Some(Rmw::Sub) if host_nvidia() => self.lds_subtract(p, v0),
+            Some(Rmw::Add) if host_nvidia() && let Some(x) = self.s.m.negated(v0) => self.lds_subtract(p, x),
             Some(op) => self.s.m.atomic(self.cur, op, p, v0),
             // Compare with data0, store data1.
             None => self
@@ -6193,6 +6209,18 @@ impl<'a> Lower<'a> {
                 Ok(())
             }
         }
+    }
+
+    /// An LDS atomic subtract, written as an add to avoid the NVIDIA PSO
+    /// compiler rejection in Cool Fox #129. The active lanes all read -1
+    /// from the same lane, keeping the subtraction and its returned old value.
+    fn lds_subtract(&mut self, p: V, x: V) -> V {
+        let c = self.cur;
+        let all = self.s.m.i32(u32::MAX);
+        let minus_one = self.s.op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, self.s.t.i32, 118, &[all]);
+        self.s.flags |= flags::WAVE_OPS;
+        let minus_x = self.s.m.bin(c, Bin::Mul, x, minus_one);
+        self.s.m.atomic(c, super::bitcode::Rmw::Add, p, minus_x)
     }
 
     /// Writes to buffers made before are seen, by every group, before those made after.

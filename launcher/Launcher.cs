@@ -559,7 +559,8 @@ namespace Foxhound
             "VICTORY_AMBIENT", "VICTORY_AMBIENT_AIR", "VICTORY_AMBIENT_SPECULAR", "VICTORY_DISPLAY", "VICTORY_LAUNCHER_KEYS", "VICTORY_CONTROLS_FILE",
             "VICTORY_PLACED_ORDER", "VICTORY_FRAMEGEN_FRAMES", "VICTORY_DATA_DIR", "VICTORY_GAMERTAG", "VICTORY_TEARING", "VICTORY_FSR_FRAMEGEN", "VICTORY_LEAVE_OUT", "VICTORY_HELPER_PRIORITY", "VICTORY_FG_RECT", "VICTORY_FG_BARS_CLEAR",
             "VICTORY_CARD_AWAKE", "VICTORY_PIPELINE_WAIT_MS", "VICTORY_FG_HEADROOM_MB", "VICTORY_AMBIENT_ALPHA_CLAMP",
-            "VICTORY_SHARED_TEXTURE_PRESSURE", "VICTORY_REFRESH_INDEX",
+            "VICTORY_SHARED_TEXTURE_PRESSURE", "VICTORY_REFRESH_INDEX", "VICTORY_AMBIENT_CLEAN",
+            "VICTORY_WINDOW_KB", "VICTORY_WINDOW_TAILS", "VICTORY_POOL_PACK",
         };
 
         public static bool SeriesS(Store s) { return s.Get("resolution", "1440") == "1080"; }
@@ -597,6 +598,10 @@ namespace Foxhound
             foreach (string kv in Base) { int eq = kv.IndexOf('='); env[kv.Substring(0, eq)] = kv.Substring(eq + 1); }
             string res = s.Get("resolution", "1440");
             if (res == "1440") env["VICTORY_NATIVE_1440P"] = "1";
+            // A 12 GiB RTX 5070 reported a median 860 MiB free inside largely
+            // nonempty heaps. Pack new allocations before trying smaller heaps.
+            if (res == "1440" && card.Nvidia && card.Rtx50 && card.Gb >= 11 && card.Gb <= 12.5)
+                env["VICTORY_POOL_PACK"] = "1";
             string dlss = s.Get("dlss", "balanced");
             if (dlss != "off" && DlssUsable(s, card))
             {

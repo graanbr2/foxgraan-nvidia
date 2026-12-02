@@ -6315,27 +6315,31 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
             shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
         }
     };
-    // The window is there already (nearly always): readers share the lock.
-    if !(unsized_ask && tails()) && !(any && fine() && !unsized_ask) {
+    let use_tail = unsized_ask && tails();
+    let use_covering = any && !unsized_ask && fine();
+    let pick = |map: &BTreeMap<(u64, u64), Arc<Shadow>>| {
+        let there = || map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
+        if use_tail {
+            longest_tail(there(), address, end).unwrap_or_else(|| tail_of(address, end))
+        } else if use_covering {
+            // Consider windows beginning in the same cell and covering the whole request.
+            holder(there(), address, end).unwrap_or(named)
+        } else {
+            named
+        }
+    };
+    // Hits share the read lock even for fine windows and unsized tails
+    // (Victory SandBar d0132b2). Misses and mapping invalidation still
+    // serialize with each other under the write lock.
+    {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(shadow) = map.get(&named) {
+        if let Some(shadow) = map.get(&pick(&map)) {
             note(shadow);
             return Some(shadow.clone());
         }
     }
     let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-    let (start, len) = if unsized_ask && tails() {
-        let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
-        longest_tail(there, address, end).unwrap_or_else(|| tail_of(address, end))
-    } else if any && fine() && !unsized_ask {
-        // The windows that begin in the ask's cell at or below the ask (one
-        // that begins in a cell below and reaches this far is passed over:
-        // the ask then makes its own).
-        let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
-        holder(there, address, end).unwrap_or(named)
-    } else {
-        named
-    };
+    let (start, len) = pick(&map);
     if let Some(shadow) = map.get(&(start, len)) {
         note(shadow);
         return Some(shadow.clone());

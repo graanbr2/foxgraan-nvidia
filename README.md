@@ -39,10 +39,25 @@ For a comparison, add one line to **Further switches** and restart:
   applies. Look for missing geometry or effects while comparing long frames.
 
 For the RTX 5070 comparison, reuse the same folder and cache. Use Series X
-1440p, DLSS Balanced, FG 2x, the title's 30 FPS cap, Normal priority, Full
-logging and `VICTORY_FG_HEADROOM_MB=1280`. Run the same route for at least
-30 minutes past initial loading. Compare Streamline error 39, host commit,
-shared texture residency, frame times and missing textures.
+1440p, DLSS Balanced, FG off, the title's 30 FPS cap and Full logging. Keep
+the previous priority and texture settings so the rendered frame rate and
+memory use are comparable. Drive the same route for 30 minutes after loading.
+Keep `prepare.log` and the session log.
+
+The experimental build packs new allocations into fuller texture blocks at
+1440p on detected 12 GiB RTX 50 cards (`VICTORY_POOL_PACK=0` restores first
+fit). It limits empty upload and shared texture blocks on 32 GiB systems,
+preserving the grace period and references held by the GPU. It also reuses
+submission scratch and reduces contention on descriptor and memory lookups.
+Shader changes adapt Cool Fox [#130](https://github.com/DoubleGhosty/cool_fox/pull/130)
+and [#148](https://github.com/DoubleGhosty/cool_fox/pull/148). They change the
+translation fingerprint, so the first launch may translate again. The existing
+pipeline catalogue supplies the warm-up list.
+
+`VICTORY_AMBIENT_CLEAN=1` enables a separate visual comparison on the same build.
+It blends stale near-surface lighting tiles out of the ambient estimate. Check
+the interior of the house and the store under the same lighting. Test this
+switch after the baseline run, since it changes the visual result.
 
 A fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer that runs an Xbox Series title
 natively on Windows from files **you** supply. foxhound is tuned for **NVIDIA RTX** GPUs: DLSS Super Resolution and

@@ -484,6 +484,13 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float has = dot(was, LUMA);
     was *= min(1.0, top / max(has, 1e-6));
     float3 now = max(was, found);
+#ifdef CLEAN_NEAR
+    // Cool Fox #151: stale screen-probe tiles can pass the luma cap. Use
+    // the depth-aware estimate nearby, blending back to sky light at range.
+    float previous_share = saturate((c.z - 100.0) / 150.0);
+    now = lerp(found, now, previous_share);
+    was *= previous_share;
+#endif
     light[p] = pack(now);
     if (once_or_alpha_clamp > 0.0) {
         // At the places the next keep reads, the share of the light that is
@@ -523,10 +530,11 @@ unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
 
-fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
+fn make(device: &ID3D12Device, clean_near: bool, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
     let mut root: Option<ID3D12RootSignature> = None;
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
-        let code = crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
+        let clean = if clean_near && part == "RAISE" { "#define CLEAN_NEAR\n" } else { "" };
+        let code = crate::host::compile(&format!("#define {part}\n{clean}{SOURCE}"), entry, s!("cs_5_1"))?;
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {
             if root.is_none() {
@@ -566,7 +574,11 @@ fn pass() -> Option<&'static Pass> {
     static PASS: OnceLock<Option<Pass>> = OnceLock::new();
     PASS.get_or_init(|| {
         let host = host()?;
-        make(&host.device, |bytes| host.uav_buffer(bytes))
+        let clean_near = std::env::var_os("VICTORY_AMBIENT_CLEAN").is_some_and(|v| v == "1");
+        if clean_near {
+            tracing::info!("VICTORY_AMBIENT_CLEAN=1: using the ambient estimate for nearby surfaces");
+        }
+        make(&host.device, clean_near, |bytes| host.uav_buffer(bytes))
             .inspect_err(|e| tracing::warn!(error = %e, "no stand-in for the indirect light"))
             .ok()
     })
@@ -869,9 +881,11 @@ mod tests {
     /// The passes compile with the system's compiler and the host takes them.
     #[test]
     fn the_passes_build() {
+        crate::host::compile(&format!("#define RAISE\n#define CLEAN_NEAR\n{SOURCE}"), s!("raise"), s!("cs_5_1"))
+            .expect("the near-surface ambient pass");
         let Some(host) = host() else {
             return;
         };
-        make(&host.device, |bytes| host.uav_buffer(bytes)).expect("the passes");
+        make(&host.device, false, |bytes| host.uav_buffer(bytes)).expect("the passes");
     }
 }

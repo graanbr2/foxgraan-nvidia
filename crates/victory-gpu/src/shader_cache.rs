@@ -135,7 +135,15 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+    let translate = |c: &[u8]| {
+        use victory_shader::emit;
+        let shader = if emit::host_nvidia() && blake3::hash(c).as_bytes().starts_with(&[0x6b, 0x82, 0xbc, 0x7d, 0x22, 0x01, 0x6c, 0xb5]) {
+            emit::translate_with_wave_pairs(c)
+        } else {
+            emit::translate(c)
+        };
+        shader.map_err(|e| e.to_string())
+    };
     let shader = match CACHE.get() {
         Some(cache) => cached(cache, &build(), container, translate),
         None => translate(container),

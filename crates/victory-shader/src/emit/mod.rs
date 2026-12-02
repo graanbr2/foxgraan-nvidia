@@ -90,6 +90,8 @@ mod diff_tests;
 mod filter3d_tests;
 #[cfg(all(test, windows))]
 mod intersect_tests;
+#[cfg(all(test, windows))]
+mod lds_sub_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
 mod lower;
@@ -120,7 +122,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use sampler::StaticSampler;
-pub use lower::{host_settings, set_host_max_wave, set_host_nvidia, set_host_rdna};
+pub use lower::{host_nvidia, host_settings, set_host_max_wave, set_host_nvidia, set_host_rdna};
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
@@ -519,9 +521,19 @@ pub struct UserData {
 /// already translated came out changed (an extra evaluation in each), for
 /// the sake of 9 that did not translate.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
-    match translate_plain(container) {
+    translate_with_policy(container, false)
+}
+
+/// Translate a known compute shader using the paired wave64 retry on wave32
+/// hardware. The caller identifies the shader by its container hash.
+pub fn translate_with_wave_pairs(container: &[u8]) -> Result<HostShader, ShaderError> {
+    translate_with_policy(container, true)
+}
+
+fn translate_with_policy(container: &[u8], wave_pairs: bool) -> Result<HostShader, ShaderError> {
+    match translate_plain(container, wave_pairs) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
-            lower::with_first_half_pairs(|| translate_plain(container))
+            lower::with_first_half_pairs(|| translate_plain(container, wave_pairs))
         }
         other => other,
     }
@@ -530,7 +542,7 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
 mod water_light_writers;
 mod water_tile_append;
 
-fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
+fn translate_plain(container: &[u8], wave_pairs: bool) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
     let dxil = c
         .part(FourCC::DXIL)
@@ -567,7 +579,7 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
     let io = io::raise(&p, &native)?;
     let st = st?;
-    emit(&c, &native, &p, &st, &io, &res)
+    emit_with_policy(&c, &native, &p, &st, &io, &res, wave_pairs)
 }
 
 /// Emits a program whose earlier stages already ran.
@@ -578,6 +590,18 @@ pub fn emit(
     st: &structure::Structured,
     io: &io::Io,
     res: &resource::Resources,
+) -> Result<HostShader, ShaderError> {
+    emit_with_policy(c, native, p, st, io, res, false)
+}
+
+fn emit_with_policy(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+    wave_pairs: bool,
 ) -> Result<HostShader, ShaderError> {
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
@@ -720,7 +744,12 @@ pub fn emit(
             )
             || matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 128)
                 && c.digest == [0x50, 0xcf, 0x28, 0x32, 0x8b, 0x58, 0x05, 0x3d, 0xa8, 0x9a, 0x8d, 0xa0, 0x1a, 0xa1, 0x23, 0xc6];
-        let wide_on = wide_option.as_ref().map_or(scene_kernel, |v| v == "1");
+        // Cool Fox #148 tries the exact paired form before approximate
+        // half-waves. Use it only for the known failed compute on NVIDIA.
+        let paired_retry = wave_pairs
+            && matches!(native.io, crate::native::StageIo::Cs(cs)
+                if cs.threads.iter().product::<u32>().is_multiple_of(64));
+        let wide_on = wide_option.as_ref().map_or(scene_kernel || paired_retry, |v| v == "1");
         // A single guest wave can iterate an active-lane loop until both host
         // halves have finished. The precise latch and convergence conditions
         // for the driver compute route are checked by widen().

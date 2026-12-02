@@ -6,13 +6,17 @@
 //! reads it through a table and finds the slot changed.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
+
+fn resource_ptr(resource: &ID3D12Resource) -> usize {
+    windows::core::Interface::as_raw(resource) as usize
+}
 
 /// Bound dynamic raw views to their host buffer. Set VICTORY_RAW_VIEW_CLAMP=0
 /// to use the requested range without querying the host width. From
@@ -173,6 +177,9 @@ pub(crate) struct HostHeap {
     /// waited for most (5.6 % of their time, profile waits-1: each descriptor
     /// made for a draw takes it, and lets go of what the slot held under it).
     kept: Box<[Mutex<Option<ID3D12Resource>>]>,
+    /// Pointer identity for the unchanged-resource fast path. The actual
+    /// COM reference and retirement still belong to `kept`.
+    kept_raw: Box<[AtomicUsize]>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Vec<bool>)>,
@@ -2428,6 +2435,7 @@ impl HostHeap {
             waiting: Mutex::default(),
             away: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
+            kept_raw: (0..count + extra).map(|_| AtomicUsize::new(0)).collect(),
             next: Mutex::new((0, vec![false; extra as usize])),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
@@ -2624,7 +2632,7 @@ impl HostHeap {
             static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let times = REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             if times.is_power_of_two() {
-                tracing::warn!(n, times, dynamic = end, "no free dynamic descriptor slots: a table is not made");
+                tracing::warn!(n, times, dynamic = end, free = self.free.load(Ordering::Relaxed), "no free dynamic descriptor slots: a table is not made");
             }
             #[cfg(feature = "diagnostics")]
             {
@@ -2996,7 +3004,7 @@ impl HostHeap {
             return false;
         }
         let _made = self.made.lock(index);
-        self.made.get(index) == Some(key) && self.kept_in(index).is_some()
+        self.made.get(index) == Some(key) && self.kept_raw[index as usize].load(Ordering::Acquire) != 0
     }
 
     /// Levels on demand (`crate::tiles`): makes again the host slots of the
@@ -4117,30 +4125,36 @@ impl HostHeap {
     /// COM pointer matches).
     fn replace_kept(&self, index: u32, resource: Option<ID3D12Resource>) -> Option<ID3D12Resource> {
         let slot = self.kept.get(index as usize)?;
-        use windows::core::Interface;
         let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
         // The same again: nothing to retire.
-        if slot.as_ref().map(Interface::as_raw) == resource.as_ref().map(Interface::as_raw) {
+        let ptr = resource.as_ref().map_or(0, resource_ptr);
+        if slot.as_ref().map_or(0, resource_ptr) == ptr {
             return None;
         }
-        std::mem::replace(&mut *slot, resource)
+        let old = std::mem::replace(&mut *slot, resource);
+        self.kept_raw[index as usize].store(ptr, Ordering::Release);
+        old
     }
 
-    /// As [`HostHeap::keep`], borrowing `resource` so a slot that already
-    /// Holds `resource` in slot `index` and returns the previously held
-    /// resource if replaced (without cloning when the raw COM pointer matches).
+    /// Borrow a resource and retain it only when the slot's owner changes
+    /// it. Callers already serialize writes to the descriptor itself.
     fn replace_kept_ref(&self, index: u32, resource: Option<&ID3D12Resource>) -> Option<ID3D12Resource> {
-        let slot = self.kept.get(index as usize)?;
-        use windows::core::Interface;
-        let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
-        // The same again: nothing to clone or retire.
-        if slot.as_ref().map(Interface::as_raw) == resource.map(Interface::as_raw) {
+        let ptr = resource.map_or(0, resource_ptr);
+        let kept_raw = self.kept_raw.get(index as usize)?;
+        if kept_raw.load(Ordering::Acquire) == ptr {
             return None;
         }
-        std::mem::replace(&mut *slot, resource.cloned())
+        let slot = self.kept.get(index as usize)?;
+        let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.as_ref().map_or(0, resource_ptr) == ptr {
+            return None;
+        }
+        let old = std::mem::replace(&mut *slot, resource.cloned());
+        kept_raw.store(ptr, Ordering::Release);
+        old
     }
 
-    /// holds the same COM object returns without cloning (`AddRef`/`Release`).
+    /// Retain a borrowed resource and retire the old reference after GPU use.
     fn keep_ref(&self, index: u32, resource: Option<&ID3D12Resource>) {
         // A running submission may still read the old resource through
         // this slot.

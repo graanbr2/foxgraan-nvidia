@@ -1,4 +1,4 @@
-Foxgraan-NVIDIA (experimental memory residency build)
+Foxgraan-NVIDIA (experimental memory and shader build)
 ====================================================
 
 This build is based on Foxhound v0.8.2. Close the original Foxhound before
@@ -90,6 +90,17 @@ the time spent preparing submissions and the appearance of streamed textures.
 The memory snapshot runs with or without DLSS. It includes pool capacity,
 reusable space and space waiting to be reused. These figures overlap with
 other memory counters and should be compared separately.
+
+At 1440p on detected 12 GiB RTX 50 cards, new texture allocations are packed
+into fuller blocks. VICTORY_POOL_PACK=0 restores first-fit allocation. On
+32 GiB hosts, the two host texture pools retain at most two empty blocks each
+when there is room and fewer under pressure. Live resources retain the same
+retirement checks. Shader translations use a new cache fingerprint. Keep the
+cache folder so the pipeline catalogue can drive the first warm-up.
+
+Optional visual comparison on the same build: add VICTORY_AMBIENT_CLEAN=1
+in Further switches and restart. This tries to suppress stale lighting tiles
+on nearby surfaces. Remove the line to restore the original ambient estimate.
 
 Optional comparisons in Further switches, one per run:
 

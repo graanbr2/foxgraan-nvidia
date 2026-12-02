@@ -74,6 +74,8 @@ static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 /// Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
     let pressure = crate::residency::pressured();
+    let critical = crate::residency::critical_commit();
+    let limited = crate::residency::limited_host_ram();
     let limit = spares(memory, crate::host::keep_freed() && !pressure);
     SPARES.store(limit, Ordering::Relaxed);
     let tick = now();
@@ -85,25 +87,14 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
             && memory.is_some_and(|[budget, used, ..]| budget != 0 && budget.saturating_sub(used) < (256 << 20));
         pool.reclaim(tick, if fg_tight { 0 } else { limit }, true);
     }
+    // Both pools allocate from system RAM, with their own reserve. Only
+    // empty blocks that are past the existing grace period can be reclaimed.
+    let host_limit = if critical { 0 } else if pressure { 1 } else if limited { 2 } else { STAGING_KEPT };
     if let Ok(mut pool) = STAGING.try_lock() {
-        let staging_limit = if crate::residency::critical_commit() {
-            0
-        } else if pressure {
-            1
-        } else {
-            limit
-        };
-        pool.reclaim(tick, staging_limit, true);
+        pool.reclaim(tick, host_limit, true);
     }
     if let Ok(mut pool) = PC_TEXTURES.try_lock() {
-        let pc_limit = if crate::residency::critical_commit() {
-            0
-        } else if pressure {
-            1
-        } else {
-            limit
-        };
-        pool.reclaim(tick, pc_limit, true);
+        pool.reclaim(tick, host_limit, true);
     }
 }
 
@@ -284,7 +275,7 @@ struct Pool<B> {
 impl<B: Clone> Pool<B> {
     /// `block_size` 0: [`texture_block`].
     const fn new(most: usize, block_size: u64) -> Pool<B> {
-        Pool { blocks: Vec::new(), resting: VecDeque::new(), resting_bytes: 0, spare: 0, most, block_size, retry_growth_at: 0 }
+        Pool { blocks: Vec::new(), resting: VecDeque::new(), resting_bytes: 0, spare: SPARE, most, block_size, retry_growth_at: 0 }
     }
 
     fn size(&self) -> u64 {
@@ -316,14 +307,23 @@ impl<B: Clone> Pool<B> {
         self.rested(now);
         let mut found = None;
         if pack() {
-            // The ripe block with the fewest free bytes that has a place.
-            let fullest = self
-                .blocks
-                .iter()
-                .enumerate()
-                .filter_map(|(i, b)| b.as_ref().filter(|b| ripe.is(b) && b.free.place(len, align).is_some()).map(|b| (b.free.1, i)))
-                .min();
-            found = fullest.and_then(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
+            // Search free ranges only in blocks that could improve on the
+            // best fit so far. An exact fit cannot be improved.
+            let mut fullest = None;
+            let mut best_free = u64::MAX;
+            for (i, block) in self.blocks.iter().enumerate() {
+                if let Some(b) = block
+                    && b.free.1 >= len && b.free.1 < best_free
+                    && ripe.is(b) && b.free.place(len, align).is_some()
+                {
+                    best_free = b.free.1;
+                    fullest = Some(i);
+                    if best_free == len {
+                        break;
+                    }
+                }
+            }
+            found = fullest.and_then(|i| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
         } else {
             for (i, block) in self.blocks.iter_mut().enumerate() {
                 if let Some(block) = block
@@ -400,10 +400,10 @@ impl<B: Clone> Pool<B> {
         self.resting.push_back((now + REST, piece));
     }
 
-    /// Makes the pieces that rested long enough free, and lets go of empty
-    /// blocks past [`SPARE`].
+    /// Makes the pieces that rested long enough free, under this pool's
+    /// last limit from [`room`].
     fn rested(&mut self, now: u64) {
-        self.reclaim(now, SPARES.load(Ordering::Relaxed), false);
+        self.reclaim(now, self.spare, false);
     }
 
     fn reclaim(&mut self, now: u64, limit: usize, sweep: bool) {
@@ -1108,7 +1108,8 @@ mod tests {
         assert_eq!(pool.blocks(), 1);
         assert!(pool.resting.is_empty());
         pool.give(held, REST);
-        pool.reclaim(2 * REST, 0, true);
+        // The allocation path must honor the pool's last pressure limit too.
+        pool.rested(2 * REST);
         assert_eq!(pool.blocks(), 0);
     }
 
