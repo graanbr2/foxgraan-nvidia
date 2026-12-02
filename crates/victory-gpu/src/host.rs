@@ -2800,7 +2800,7 @@ impl CardPlan {
             return;
         }
         let checking = crate::shadow::gpu_ro_check();
-        static WARNED: AtomicU64 = AtomicU64::new(0);
+        static WARNED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         for r in self.ranges.iter().filter(|r| !r.picked && r.compared) {
             let (base, len) = r.shadow.span();
             for p in 0..r.span.pieces {
