@@ -2207,14 +2207,13 @@ fn committed_by_query(at: *const u8, len: usize) -> bool {
     true
 }
 
-/// How many bytes of `[at, at + len)` are committed memory: all of a
-/// texture that is there, some of one streaming in (its smaller mips lie
-/// at the start of its memory, and their pages are mapped first), none of
-/// one not there. With neither the first nor the last page committed the
-/// answer is none without a look at the pages between (two queries for the
-/// slots whose texture is away, which are asked again and again).
+/// How many bytes of `[at, at + len)` are available to upload. Keep the
+/// block-based path for a mapped start. With an unmapped start, a resident
+/// mip can still lie anywhere inside the range, including between two holes.
 pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
+    };
     if len == 0 {
         return 0;
     }
@@ -2229,10 +2228,7 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
     {
         return there;
     }
-    if !committed(at, 1) && !committed((end - 1) as *const u8, 1) {
-        return 0;
-    }
-    if !by_query() {
+    if !by_query() && committed(at, 1) {
         static BY_PAGE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *BY_PAGE.get_or_init(|| std::env::var_os("VICTORY_MAPPED_BY_PAGE").is_some_and(|v| v == "1")) {
             // By page, without the walk: whole pages, cut to the range.
@@ -2269,7 +2265,7 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
         if n == 0 || next <= p {
             break;
         }
-        if info.State == MEM_COMMIT {
+        if info.State == MEM_COMMIT && info.Protect & (PAGE_GUARD | PAGE_NOACCESS) == 0 {
             there += (next - p) as u64;
         }
         p = next;
@@ -2393,6 +2389,30 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
 #[cfg(test)]
 mod title_memory_tests {
     use super::with_title;
+
+    #[test]
+    fn mapped_bytes_counts_readable_texture_pages_between_unmapped_ends() {
+        use windows_sys::Win32::System::Memory::*;
+        const PAGE: usize = 4096;
+        // SAFETY: this reservation belongs to the test. All addresses below
+        // are inside it, and no contents are accessed through the raw pointers.
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), 8 * PAGE, MEM_RESERVE, PAGE_NOACCESS).cast::<u8>();
+            assert!(!base.is_null());
+            let middle = base.add(2 * PAGE).cast();
+            let blocked = base.add(5 * PAGE).cast();
+            let guarded = base.add(6 * PAGE).cast();
+            assert_eq!(VirtualAlloc(middle, 2 * PAGE, MEM_COMMIT, PAGE_READWRITE), middle);
+            assert_eq!(VirtualAlloc(blocked, PAGE, MEM_COMMIT, PAGE_NOACCESS), blocked);
+            assert_eq!(VirtualAlloc(guarded, PAGE, MEM_COMMIT, PAGE_READWRITE | PAGE_GUARD), guarded);
+
+            let partial = super::mapped_bytes(base.add(31), 7 * PAGE);
+            let absent = super::mapped_bytes(base, PAGE);
+            assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
+            assert_eq!(partial, (2 * PAGE) as u64);
+            assert_eq!(absent, 0);
+        }
+    }
 
     /// Whether memory is all there is answered by the runtime's views of
     /// physical pages where they lie, and by Windows where none does.
