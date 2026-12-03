@@ -364,8 +364,15 @@ pub(crate) fn early(p: &Arc<Pending>) {
     }
     if !p.shaders.is_empty() && (p.scene_input || super::library::wanted_early(&p.key)) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
-        start(p, if p.scene_input { REQUESTED } else { EARLY });
+        start(p, if p.scene_input || (p.screen && screens_first() && screen_early()) { REQUESTED } else { EARLY });
     }
+}
+
+/// Start screen passes that previous runs used in the screen-priority queue.
+/// `VICTORY_SCREEN_EARLY=0` restores prioritization only on first use.
+fn screen_early() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SCREEN_EARLY").is_none_or(|v| v != "0"))
 }
 
 /// Whether the frame's budget is one for all threads together: a thread

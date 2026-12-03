@@ -260,6 +260,17 @@ fn bake_source_failed(index: u32, view: &View, why: &str) {
     }
 }
 
+/// A one-shot bake can use the shared pool when VRAM is full, but it must
+/// keep the host's critical commit reserve. Existing local pieces are still
+/// usable when neither memory segment can grow.
+fn host_bake_source(resource: This, memory: Option<[u64; 4]>) -> Option<&'static ID3D12Resource> {
+    let full = !crate::resource::room(memory);
+    let shared = full && crate::resource::pc_room(memory) && !crate::residency::critical_commit();
+    let _in_pc = shared.then(|| crate::resource::InPc::new(true));
+    let _reuse = (full && !shared).then(crate::pool::only_free_pieces);
+    crate::resource::host_resource(resource)
+}
+
 /// Adds one bake's counts to [`BAKE_SOURCES`] and says them: every bake
 /// that found a source not up to date (the first 256), and the totals at
 /// bakes 1, 2, 4, 8 ...
@@ -2058,19 +2069,15 @@ impl State {
             if sampler_heap.is_none() {
                 sampler_heap = crate::host::host().and_then(|h| h.fallback_sampler_heap().cloned());
             }
-            let mut heaps: Vec<Option<ID3D12DescriptorHeap>> = Vec::with_capacity(2);
-            if let Some(h) = view_heap {
-                list.keep(&h);
-                heaps.push(Some(h));
-            }
-            if let Some(h) = sampler_heap {
-                list.keep(&h);
-                heaps.push(Some(h));
-            }
-            if !heaps.is_empty() {
-                // SAFETY: an open list and shader-visible heaps.
-                unsafe { l.SetDescriptorHeaps(&heaps) };
-            }
+            let (Some(view), Some(sampler)) = (view_heap, sampler_heap) else {
+                self.host_heaps_set = false;
+                once!("descriptor heap unavailable; skipping draw or dispatch until both heaps can be bound");
+                return false;
+            };
+            list.keep(&view);
+            list.keep(&sampler);
+            // SAFETY: an open list, with both shader-visible heaps ready.
+            unsafe { l.SetDescriptorHeaps(&[Some(view), Some(sampler)]) };
             self.host_heaps = self.heaps;
             self.host_heaps_set = true;
             self.host_roots = [0; 2];
@@ -2677,6 +2684,7 @@ impl State {
         let pending = host.take_pending_list_flips();
         let mut promoted = 0usize;
         if !pending.is_empty() {
+            let memory = crate::host::host().and_then(|h| h.video_memory());
             let this_list = (std::ptr::from_ref(list) as usize, list.epoch());
             let sampled = UsedResource {
                 kind: ResourceType::Srv,
@@ -2706,10 +2714,15 @@ impl State {
                 }
                 if sync.is_some() || origin != this_list {
                     let placed = crate::descriptor::host::placed_texture(&view);
-                    if let Some(&View::Shader(resource, _)) = placed.as_ref().or(Some(&view)) {
+                    if let Some(&View::Shader(resource, _)) = placed.as_ref().or(Some(&view))
+                        && resource != 0
+                    {
                         let resource = resource as This;
-                        let texture = crate::resource::host_resource(resource);
-                        let title_fills = texture.is_some_and(crate::texture::title_written);
+                        let Some(texture) = host_bake_source(resource, memory) else {
+                            host.restore_pending_list_flip(item);
+                            continue;
+                        };
+                        let title_fills = crate::texture::title_written(texture);
                         let first = match (&placed, &view) {
                             (Some(_), View::Placed(_, _, desc)) => crate::resource::first_mip(desc),
                             _ => 0,
@@ -2893,6 +2906,7 @@ impl State {
         }
         let mut n = [0u64; BAKE_SOURCE_COUNTS];
         n[0] = 1;
+        let memory = crate::host::host().and_then(|h| h.video_memory());
         for index in self.bake_sources(p, heap) {
             let Some(handle) = heap.handle(index) else { continue };
             let Some((view, key)) = host.prepare_bake_slot(index, handle) else { continue };
@@ -2916,7 +2930,7 @@ impl State {
             }
             let shown = host.texture_slot_made_from(index, handle);
             let had_copy = crate::resource::made_copy(resource).is_some();
-            let Some(texture) = crate::resource::host_resource(resource) else {
+            let Some(texture) = host_bake_source(resource, memory) else {
                 // The host refused it (its creation failed).
                 n[8] += 1;
                 bake_source_failed(index, &view, "the host has no copy of it (refused)");
@@ -3584,29 +3598,18 @@ impl State {
             // under the line. `VICTORY_REUPLOAD_WHEN_FULL=0`: refused, as
             // before.
             let moved = crate::resource::compaction_enabled() && host.texture_slot_moved(index);
-            let _reuse = moved.then(crate::pool::only_free_pieces);
             let mut in_pc = false;
+            let mut reuse_only = moved;
             if !room {
                 let has_its_texture = moved || reupload_when_full()
                     && rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle)));
                 in_pc = !has_its_texture && pc_room;
-                if !has_its_texture && !in_pc {
-                    refused += 1;
-                    outcome(slot_outcome::HELD);
-                    if full_card_pass() {
-                        // Held back for the frames of about four seconds
-                        // (`most`), or until the card has room; the pass
-                        // goes on, within a count that bounds one pass.
-                        tells.tell(index, write, Told::Held(frame + most));
-                        if refused > 1024 {
-                            break;
-                        }
-                    } else if refused > 256 {
-                        break;
-                    }
-                    continue;
-                }
-                let n = if in_pc { 0 } else { HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1 };
+                reuse_only |= !has_its_texture && !in_pc;
+                let n = if has_its_texture {
+                    HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1
+                } else {
+                    0
+                };
                 if n == 1 || n != 0 && n.is_multiple_of(500) {
                     tracing::info!(
                         so_far = n,
@@ -3615,6 +3618,9 @@ impl State {
                     );
                 }
             }
+            // A full card or a move may still have a suitable free piece.
+            // Never grow the pool or commit a new texture for this attempt.
+            let _reuse = reuse_only.then(crate::pool::only_free_pieces);
             // Made in the PC's memory, wherever this slot's host texture is made
             // from here on (the mirror, or the upload after it): to the end of
             // the slot's turn.
@@ -3639,7 +3645,7 @@ impl State {
             let late = !shows_other
                 && !baking
                 && !sync_bake
-                && crate::descriptor::host::show_after()
+                && (reuse_only || crate::descriptor::host::show_after())
                 && rest(1, || heap.handle(index).is_some_and(|handle| !host.texture_slot_made_from(index, handle)));
             let (view, bake_key) = timed(6, || {
                 if sync_bake {
@@ -3689,8 +3695,23 @@ impl State {
                 }
             };
             let texture = timed(5, || crate::resource::host_resource(resource));
-            if moved && texture.is_none() {
-                tells.tell(index, write, Told::Later(frame, (most / 8).max(1)));
+            if reuse_only && !resource.is_null() && texture.is_none() {
+                outcome(slot_outcome::HELD);
+                if moved {
+                    tells.tell(index, write, Told::Later(frame, (most / 8).max(1)));
+                    continue;
+                }
+                refused += 1;
+                if full_card_pass() {
+                    tells.tell(index, write, Told::Held(frame + most));
+                    if refused > 1024 {
+                        break;
+                    }
+                } else if refused > 256 {
+                    break;
+                } else {
+                    tells.tell(index, write, Told::Later(frame, (most / 8).max(1)));
+                }
                 continue;
             }
             if in_pc && crate::resource::pc_texture_deferred() {
@@ -4054,6 +4075,32 @@ impl State {
         }
     }
 
+    /// Which surfaces the reflection-miss dispatch processes, from its first
+    /// root constant. Unknown variants must keep the original dispatch.
+    fn miss_layer(&self, p: &HostPipeline) -> Option<u32> {
+        let t = p.stages.first()?.translated();
+        let constants = t.used.iter().find(|u| u.root == RootType::Constants)?;
+        match self.roots_ref(true).get(usize::from(constants.slot))? {
+            Root::Constants(c) => c.first().copied(),
+            _ => None,
+        }
+    }
+
+    /// Keep the sky fill for real ray misses and for water or transparent
+    /// surfaces. Without ray tracing, filling opaque misses can add noise.
+    fn skip_opaque_sky_miss(&self, p: &HostPipeline) -> bool {
+        if p.stages.first().and_then(|s| s.shader.ambient) != Some(crate::ambient::Role::Miss) {
+            return false;
+        }
+        static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        !*KEEP.get_or_init(|| {
+            std::env::var_os("VICTORY_RAYMISS_KEEP").map_or_else(
+                || crate::dxr::requested() || std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1"),
+                |v| v != "0",
+            )
+        }) && self.miss_layer(p) == Some(crate::ambient::MISS_OPAQUE)
+    }
+
     /// The stand-in for the indirect light after a dispatch of `p`
     /// (`crate::ambient`). Whether it recorded anything.
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
@@ -4065,15 +4112,7 @@ impl State {
         // constant): water's reflections are left as they are (the depth
         // here is of what lies under it).
         let layer = match role {
-            Role::Miss => t
-                .used
-                .iter()
-                .find(|u| u.root == RootType::Constants)
-                .and_then(|u| match self.roots_ref(true).get(usize::from(u.slot)) {
-                    Some(Root::Constants(c)) => c.first().copied(),
-                    _ => None,
-                })
-                .unwrap_or(u32::MAX),
+            Role::Miss => self.miss_layer(p).unwrap_or(u32::MAX),
             _ => 0,
         };
         // The alpha layer only with VICTORY_AMBIENT_SPECULAR_ALPHA=1: its pixels
@@ -5454,6 +5493,10 @@ impl State {
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
         };
+        if kind == DISPATCH && self.skip_opaque_sky_miss(p) {
+            once!("omitting sky fill for opaque reflection misses (VICTORY_RAYMISS_KEEP=1 keeps it)");
+            return true;
+        }
         // Indirect rectangles (the title's tiled lighting, 256
         // indirect draws a frame, makes their corners from the vertex
         // number) are completed by the pipeline's geometry stage: the

@@ -434,7 +434,12 @@ namespace Foxhound
                                 object name = k.GetValue("DriverDesc");
                                 if (size == null || name == null) continue;
                                 if (only != null && !string.Equals(name.ToString().Trim(), only, StringComparison.OrdinalIgnoreCase)) continue;
-                                double gb = Convert.ToInt64(size) / 1073741824.0;
+                                byte[] bytes = size as byte[];
+                                long own;
+                                if (bytes != null && bytes.Length == 8) own = BitConverter.ToInt64(bytes, 0);
+                                else if (size is long || size is int) own = Convert.ToInt64(size);
+                                else continue;
+                                double gb = own / 1073741824.0;
                                 if (gb > best.Gb) { best.Gb = gb; best.Name = name.ToString(); }
                             }
                         }
@@ -482,9 +487,9 @@ namespace Foxhound
                     "Lossless Scaling: the game is set up for the Lossless Scaling app's frame generation, which you start yourself (LSFG, X2 or Adaptive, then Scale and click the game): borderless full screen, DLSS Frame Generation off, frames shown at the next refresh. It sees the finished picture, so the interface and small bright details can smear, and it shares the card with the game: on the development PC busy scenes fell to 15 rendered and 30 shown a second. This choice sets the game up as in the one session that did not freeze there (a window, DLSS Balanced, 2.5 GB of the card left to the app, our helper threads at normal priority); with DLSS Quality and full screen two sessions froze the whole PC. " +
                     "Experimental: reports of the title stopping at its first loading with DLSS on: with the 60 fps frame rate (RTX 4090, RTX 5070 Ti), and with 30 fps on a PC whose memory for programs (RAM and page file) was nearly used up (RTX 5070, issue #9)."),
                 new Opt("raytracing", "Ray tracing", false, "0",
-                    new string[] { "0", "1" },
-                    new string[] { "Off", "Hardware DXR 1.1 (experimental)" },
-                    "Hardware ray tracing for lighting, shadows and reflections. Requires DirectX Raytracing tier 1.1. Takes effect after restart, uses additional VRAM and turns off the launcher's frame generation for that run."),
+                    new string[] { "0", "1", "refit" },
+                    new string[] { "Off", "Hardware DXR 1.1 (experimental)", "Hardware DXR 1.1 with geometry refits (experimental)" },
+                    "Hardware ray tracing for lighting, shadows and reflections. Requires DirectX Raytracing tier 1.1. Geometry refits update compatible acceleration structures between full rebuilds. Takes effect after restart and pauses the launcher's frame generation."),
                 new Opt("display", "Display", false, "fullscreen",
                     new string[] { "fullscreen", "borderless", "windowed" },
                     new string[] { "Fullscreen (borderless, fills the monitor)", "Borderless window", "Window with a title bar (shows fps)" },
@@ -567,9 +572,14 @@ namespace Foxhound
             "VICTORY_WINDOW_KB", "VICTORY_WINDOW_TAILS", "VICTORY_POOL_PACK", "VICTORY_STREAM_BOUND",
             "VICTORY_TEXTURE_BLOCK_MB", "VICTORY_GPU_RO_SKIP", "VICTORY_GPU_RO_GUARD", "VICTORY_QUEUE_SNAPSHOT",
             "VICTORY_KEEP_SHOWN", "VICTORY_AMBIENT_MISS_DEPTH", "VICTORY_PARTLY_CLAMP", "VICTORY_MESH_ONE_DIM", "VICTORY_MARK_KEY", "VICTORY_LAND_THREADS",
+            "VICTORY_NATIVE_RT_REFIT", "VICTORY_NATIVE_RT_REFIT_PERIOD", "VICTORY_RAYMISS_KEEP",
         };
 
-        public static bool RayTracing(Store s) { return s.Get("raytracing", "0") == "1"; }
+        public static bool RayTracing(Store s)
+        {
+            string mode = s.Get("raytracing", "0");
+            return mode == "1" || mode == "refit";
+        }
 
         public static bool SeriesS(Store s) { return s.Get("resolution", "1440") == "1080"; }
 
@@ -618,6 +628,7 @@ namespace Foxhound
                 env["VICTORY_NATIVE_RT_DECODE"] = "1";
                 env["VICTORY_NATIVE_RT_NORMALS"] = "1";
                 env["VICTORY_NATIVE_RT_FACE"] = "decode+plain";
+                env["VICTORY_NATIVE_RT_REFIT"] = s.Get("raytracing", "0") == "refit" ? "1" : "0";
                 env["VICTORY_AMBIENT_SPECULAR"] = "0";
                 env["VICTORY_FRAMEGEN"] = "0";
                 env["VICTORY_FSR_FRAMEGEN"] = "0";
@@ -1834,7 +1845,9 @@ namespace Foxhound
                     if (Array.IndexOf(Settings.NotOfShaders, p.Key.ToUpperInvariant()) < 0) parts.Add(p.Key + "=" + p.Value);
                 parts.Sort(StringComparer.Ordinal);
                 string stamp = layer.Length + " " + layer.LastWriteTimeUtc.Ticks + " " + Path.GetDirectoryName(exe) + " " + string.Join(" ", parts.ToArray());
-                string stampFile = Path.Combine(Store.Dir, "prepared.txt");
+                string rtMode;
+                bool prepareRt = toolEnv.TryGetValue("VICTORY_NATIVE_RT", out rtMode) && rtMode == "1";
+                string stampFile = Path.Combine(Store.Dir, prepareRt ? "prepared-dxr.txt" : "prepared.txt");
                 string before = File.Exists(stampFile) ? File.ReadAllText(stampFile) : "";
                 string prepLog = Path.Combine(Store.LogDir, "prepare.log");
                 File.WriteAllText(prepLog, importResult + Environment.NewLine);

@@ -131,16 +131,19 @@ after reports of corruption in Foxhound v0.8.3. For the main test leave
 Further switches blank unless your installation needs an existing setting.
 Hardware ray tracing is off by default. The Ray tracing setting enables
 DXR 1.1 on compatible cards and pauses Frame Generation for that run.
-It uses a separate shader-cache key and can use substantially more VRAM.
-Switch it off and restart to return to the usual lighting path. Native DXR
-was adapted from VIctory-RTX; delayed geometry transforms and crash tracing
-follow Darner #294 and #293.
+It uses a separate shader-cache key and preparation stamp. The geometry refit
+option updates compatible dynamic structures between full rebuilds. It is
+experimental and can be compared with the regular DXR mode on the same save
+and cache. Native DXR was adapted from VIctory-RTX; delayed geometry transforms
+and crash tracing follow Darner #294 and #293.
 
 Textures whose views are still being updated can use a neutral fallback for
 supported compressed formats. The draw also keeps depth readable when it
 tests and samples the same target (Mandy #2965).
 DXGI non-local pressure and Windows RAM/commit reserves constrain new
-speculative allocations. Existing pool storage can still be reused.
+speculative allocations. When both budgets are tight, streaming tries existing
+VRAM blocks before deferring a texture. Decoration bakes also defer publishing
+slots whose required texture failed to allocate.
 
 Optional visual comparison on the same build: add VICTORY_AMBIENT_CLEAN=1
 in Further switches and restart. This tries to suppress stale lighting tiles
@@ -150,6 +153,8 @@ Optional comparisons in Further switches, one per run:
 
 - VICTORY_AMBIENT_MISS_DEPTH=frame: try the frame depth plane for the
   reflection estimate. Compare bright grain on glass and floors.
+- VICTORY_RAYMISS_KEEP=1: restore sky fill for opaque reflection misses when
+  playing without ray tracing, for comparison with the Darner #309 behavior.
 - VICTORY_QUEUE_SNAPSHOT=1: scan a snapshot outside the texture queue lock.
   Optional after reports of corruption with the 0.8.3 streaming defaults.
 

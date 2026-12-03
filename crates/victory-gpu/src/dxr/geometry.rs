@@ -2,20 +2,9 @@ use super::capture::{Build, Checked, Geometry, Inputs, Op};
 use crate::host::HostList;
 use windows::Win32::Graphics::{Direct3D12::*, Dxgi::Common::*};
 
-/// The compressed geometries seen (`VICTORY_NATIVE_RT_DECODE`), by the title's
-/// vertex stride (bit 15: the console builder's winding flag) and the word at
-/// `vertex buffer - 0x14` (the quantization header's swizzle; `u32::MAX`: not
-/// readable), for the totals line.
-pub(crate) static COMPRESSED: std::sync::Mutex<std::collections::BTreeMap<(u64, u32), u64>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
 /// The first compressed geometries' quantization headers (bias, swizzle, scale),
 /// logged once each.
 static HEADERS_LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-/// The uncompressed triangle geometries seen, by the title's vertex format,
-/// vertex stride and index format, for the totals line (house r441: all
-/// R32G32B32_FLOAT, stride 12, R16 indices: the skinned characters among them).
-pub(crate) static PLAIN: std::sync::Mutex<std::collections::BTreeMap<(u32, u64, u32), u64>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// A typeless index stream that a GPU pass turns into R32 triangles in the
 /// sidecar's own buffer before the build (`Native::Blas`), every triangle
@@ -374,33 +363,22 @@ fn geometry(
             let compressed = opts.decode != Decode::Off
                 && raw_idx_fmt == DXGI_FORMAT_R16_TYPELESS
                 && t.index_count > 0;
-            if !compressed {
-                *PLAIN
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .entry((t.vertex_format, t.vertex_buffer_stride, t.index_format))
-                    .or_default() += 1;
-            }
-            if compressed {
+            if compressed
+                && HEADERS_LOGGED.load(std::sync::atomic::Ordering::Relaxed) < 24
+                && HEADERS_LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 24
+            {
                 let va = t.vertex_buffer_va;
                 let bias = va.checked_sub(0x20).and_then(&mut *peek);
                 let rest = va.checked_sub(0x14).and_then(&mut *peek);
                 let scale = va.checked_sub(0x10).and_then(&mut *peek);
                 let swizzle = rest.map_or(u32::MAX, |r| r[0]);
-                *COMPRESSED
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .entry((t.vertex_buffer_stride, swizzle))
-                    .or_default() += 1;
-                if HEADERS_LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 24 {
-                    let f = |w: Option<[u32; 3]>| w.map(|w| w.map(f32::from_bits));
-                    tracing::info!(target: "victory_gpu::host",
-                        stride = format_args!("{:#x}", t.vertex_buffer_stride),
-                        vertex_format = t.vertex_format,
-                        vertices = t.vertex_count,
-                        bias = ?f(bias), swizzle, scale = ?f(scale),
-                        "native RT compressed geometry: the words before its vertices");
-                }
+                let f = |w: Option<[u32; 3]>| w.map(|w| w.map(f32::from_bits));
+                tracing::info!(target: "victory_gpu::host",
+                    stride = format_args!("{:#x}", t.vertex_buffer_stride),
+                    vertex_format = t.vertex_format,
+                    vertices = t.vertex_count,
+                    bias = ?f(bias), swizzle, scale = ?f(scale),
+                    "native RT compressed geometry: the words before its vertices");
             }
             // The compressed geometry's 8-byte quantized vertex (`Decode::Full`):
             // the build reads words 1-3 as UNORM16, and a 3x4 transform from the
