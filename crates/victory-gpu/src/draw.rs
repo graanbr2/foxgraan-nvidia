@@ -1795,6 +1795,10 @@ impl State {
         if kind == victory_shader::emit::USER_DISPATCH_THREADS_X {
             return 0;
         }
+        // (native RT) The title's structures are not built: its builder does not run.
+        if kind == victory_shader::emit::USER_BVH_EMPTY {
+            return u32::from(!crate::pipeline::builder_runs());
+        }
         if kind == USER_ROOT_ADDRESS || kind == USER_ROOT_ADDRESS + 1 {
             return match self.roots_ref(compute).get(usize::from(slot)) {
                 Some(&Root::View(address)) if kind == USER_ROOT_ADDRESS => address as u32,
@@ -2008,6 +2012,14 @@ impl State {
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let l = &list.list;
+        // The depth target a draw only tests, for the views of it that the
+        // draw's shaders read (`readable`).
+        let tested = if !compute && self.depth_state == DEPTH_READ {
+            self.depth
+        } else {
+            0
+        };
+        TESTED_DEPTH.set((tested, false));
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
         if crate::host::walls_trace() {
@@ -2063,14 +2075,6 @@ impl State {
             self.host_heaps_set = true;
             self.host_roots = [0; 2];
         }
-        // The depth target a draw only tests, for the views of it that the
-        // draw's shaders read (`readable`).
-        let tested = if !compute && self.depth_state == DEPTH_READ {
-            self.depth
-        } else {
-            0
-        };
-        TESTED_DEPTH.set((tested, false));
         let root = p.root.as_raw() as usize;
         if self.host_roots[usize::from(compute)] != root {
             // SAFETY: an open list and a live root signature.
@@ -2199,6 +2203,27 @@ impl State {
                                 }
                             },
                             None => once!("a shader picks buffers from a view heap that is not set"),
+                        }
+                        continue;
+                    }
+                    if srv
+                        && (slot == victory_shader::emit::SLOT_HIT_NORMALS
+                            || slot == victory_shader::emit::SLOT_HIT_TABLES)
+                    {
+                        // Ours (opt-in native RT hit normals): the view heap's
+                        // table of instance tables by slot, and the sidecar's
+                        // pool. Without a pool every slot's table reads "none"
+                        // and the pool is never read: the table stands in.
+                        match self.heap_hit_tables(list, slot == victory_shader::emit::SLOT_HIT_NORMALS) {
+                            // SAFETY: an open list, which holds what it binds.
+                            Some(gpu) => unsafe {
+                                if compute {
+                                    l.SetComputeRootShaderResourceView(param, gpu);
+                                } else {
+                                    l.SetGraphicsRootShaderResourceView(param, gpu);
+                                }
+                            },
+                            None => once!("a shader takes hit normals without a view heap set"),
                         }
                         continue;
                     }
@@ -2578,6 +2603,32 @@ impl State {
     /// The GPU address of the bound view heap's stride/kind table without
     /// running the bindless heap buffer/texture sweep (for shaders that only
     /// inspect descriptors already mirrored via their descriptor tables).
+    /// Opt-in native RT hit normals: the address of the set view heap's
+    /// table of instance tables by slot
+    /// (`victory_shader::emit::SLOT_HIT_TABLES`), or with `pool` that of the
+    /// sidecar's pool (`SLOT_HIT_NORMALS`; the table again if there is none).
+    fn heap_hit_tables(&self, list: &HostList, pool: bool) -> Option<u64> {
+        let heap = self
+            .heaps
+            .iter()
+            .filter(|&&h| h != 0)
+            .map(|&h| crate::descriptor::heap(h as This))
+            .find(|h| !h.samplers())?;
+        let (buffer, gpu) = heap.host()?.hit_tables()?;
+        if pool
+            && let Some((buffer, gpu)) = crate::host::host().and_then(|h| h.dxr.as_ref()?.hit_normals())
+        {
+            if list.first_use(gpu as usize | 3) {
+                list.keep(buffer);
+            }
+            return Some(gpu);
+        }
+        if list.first_use(gpu as usize | 3) {
+            list.keep(buffer);
+        }
+        Some(gpu)
+    }
+
     fn heap_strides(&self, list: &HostList) -> Option<u64> {
         let heap = self
             .heaps
@@ -3532,9 +3583,11 @@ impl State {
             // had its colour only in the launches that entered the world
             // under the line. `VICTORY_REUPLOAD_WHEN_FULL=0`: refused, as
             // before.
+            let moved = crate::resource::compaction_enabled() && host.texture_slot_moved(index);
+            let _reuse = moved.then(crate::pool::only_free_pieces);
             let mut in_pc = false;
             if !room {
-                let has_its_texture = reupload_when_full()
+                let has_its_texture = moved || reupload_when_full()
                     && rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle)));
                 in_pc = !has_its_texture && pc_room;
                 if !has_its_texture && !in_pc {
@@ -3579,8 +3632,8 @@ impl State {
             let sync_bake = sync.is_some();
             let shows_other = !baking
                 && !sync_bake
-                && crate::resource::held_only()
-                && rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_shows_other(index, handle)));
+                && (moved || crate::resource::held_only()
+                    && rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_shows_other(index, handle))));
             // A slot that shows nothing of it yet, or something else, shows it
             // when the upload has run too.
             let late = !shows_other
@@ -3636,6 +3689,10 @@ impl State {
                 }
             };
             let texture = timed(5, || crate::resource::host_resource(resource));
+            if moved && texture.is_none() {
+                tells.tell(index, write, Told::Later(frame, (most / 8).max(1)));
+                continue;
+            }
             if in_pc && crate::resource::pc_texture_deferred() {
                 tells.tell(index, write, Told::Later(frame, (most / 8).max(1)));
                 served = false;
@@ -3690,9 +3747,19 @@ impl State {
                     sync.publish.push((index, handle, key));
                 } else {
                     if shows_other && let Some(handle) = heap.handle(index) {
-                        shown(2, || {
-                            let _ = host.mirror(index, handle, true);
-                        });
+                        if moved {
+                            // Another slot of the texture had the new copy
+                            // made and filled: this one is made from it too
+                            // (`mirror` leaves a slot of the same view as it
+                            // is, holding the old copy), when the lists
+                            // before this one, which hold that upload, have run.
+                            host.texture_slot_flip(list, index, handle);
+                            host.texture_slot_moved_done(index);
+                        } else {
+                            shown(2, || {
+                                let _ = host.mirror(index, handle, true);
+                            });
+                        }
                     }
                     // Its bytes are in, or on the way there in a list before.
                     if late && texture.is_some_and(crate::pool::fresh) && !crate::texture::ahead::there(resource) {
@@ -3767,6 +3834,9 @@ impl State {
             }
             if shows_other && let Some(handle) = heap.handle(index) {
                 shown(2, || host.texture_slot_flip(list, index, handle));
+                if moved {
+                    host.texture_slot_moved_done(index);
+                }
             }
             if late && let Some(handle) = heap.handle(index) {
                 shown(1, || host.texture_slot_show_after(list, index, handle));

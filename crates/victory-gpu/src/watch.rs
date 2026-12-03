@@ -962,6 +962,38 @@ fn elsewhere(at: usize, len: usize) -> Vec<(usize, Vec<usize>)> {
     crate::inplace::shown_elsewhere(at / BLOCK * BLOCK, at.saturating_add(len))
 }
 
+/// Find write-watch candidates across allocation boundaries after a grouped
+/// query was refused. Collect the spans before asking so unsupported mappings
+/// do not cause an initial part to be reset without publishing its answer.
+fn reservation_spans(first: usize, last: usize) -> Vec<(usize, usize)> {
+    use windows_sys::Win32::System::Memory::{MEM_PRIVATE, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    const MAX_REGIONS: usize = 32;
+    let mut at = first;
+    let mut spans = Vec::new();
+    let mut allocation = 0;
+    for _ in 0..MAX_REGIONS {
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: output belongs to us, and VirtualQuery does not read the address.
+        let read = unsafe { VirtualQuery((at * PAGE) as *const _, &mut info, size_of_val(&info)) };
+        let end = ((info.BaseAddress as usize).saturating_add(info.RegionSize) / PAGE).min(last);
+        if read == 0 || end <= at || info.Type != MEM_PRIVATE {
+            return Vec::new();
+        }
+        let base = info.AllocationBase as usize;
+        if base == allocation && let Some((_, past)) = spans.last_mut() {
+            *past = end;
+        } else {
+            spans.push((at, end));
+        }
+        allocation = base;
+        at = end;
+        if at == last {
+            return spans;
+        }
+    }
+    Vec::new()
+}
+
 /// One kernel asking for `pieces` (page ranges in order); by halves if it
 /// fails, as a run across two reservations or into memory that is not
 /// write-watched does. A piece alone is left to [`writes`]. Adds what was
@@ -976,6 +1008,19 @@ fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: 
         written.extend(pages);
         asked.push((first, last));
         return;
+    }
+    if crate::toggled!("VICTORY_WATCH_RESERVATIONS") {
+        let spans = reservation_spans(first, last);
+        if spans.len() > 1 {
+            for (from, to) in spans {
+                if let Some(pages) = kernel_written(from, to) {
+                    written.extend(pages);
+                    asked.push((from, to));
+                }
+            }
+            // Uncovered pieces still go through the ordinary refresh checks.
+            return;
+        }
     }
     let (a, b) = pieces.split_at(pieces.len() / 2);
     ask_run(a, asked, written);

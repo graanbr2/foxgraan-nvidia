@@ -6,6 +6,8 @@ use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORY
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
 static PRESSURED: AtomicBool = AtomicBool::new(false);
+static SHARED_PRESSURED: AtomicBool = AtomicBool::new(false);
+static SHARED_CRITICAL: AtomicBool = AtomicBool::new(false);
 static HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
 
 fn memory_status() -> Option<MEMORYSTATUSEX> {
@@ -25,21 +27,23 @@ static RETRY_UPLOAD_AT: AtomicU64 = AtomicU64::new(0);
 /// requests from different translation threads.
 struct SharedGrowth {
     refresh_at: u64,
-    available: u64,
+    commit: u64,
+    physical: u64,
 }
 
 impl SharedGrowth {
     fn admit(&mut self, bytes: u64, required: bool) -> bool {
         let reserve = if required { 256 * MIB } else { GIB };
-        if bytes == 0 || bytes > self.available.saturating_sub(reserve) {
+        if bytes == 0 || bytes > self.commit.min(self.physical).saturating_sub(reserve) {
             return false;
         }
-        self.available -= bytes;
+        self.commit -= bytes;
+        self.physical -= bytes;
         true
     }
 }
 
-static SHARED_GROWTH: Mutex<SharedGrowth> = Mutex::new(SharedGrowth { refresh_at: 0, available: 0 });
+static SHARED_GROWTH: Mutex<SharedGrowth> = Mutex::new(SharedGrowth { refresh_at: 0, commit: 0, physical: 0 });
 static SHARED_DEFERRED: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn shared_texture_policy() -> bool {
@@ -58,7 +62,8 @@ pub(crate) fn admit_shared_growth(bytes: u64, required: bool) -> bool {
     let mut growth = SHARED_GROWTH.lock().unwrap_or_else(|e| e.into_inner());
     if now >= growth.refresh_at {
         if let Some(status) = memory_status() {
-            growth.available = status.ullAvailPageFile;
+            growth.commit = status.ullAvailPageFile;
+            growth.physical = status.ullAvailPhys;
         }
         growth.refresh_at = now.saturating_add(32);
     }
@@ -197,11 +202,27 @@ fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
 }
 
 /// Called by the once-per-second submission sweep. A failed sample keeps the last good state.
-pub(crate) fn refresh() {
+pub(crate) fn refresh(shared: Option<(u64, u64)>) {
+    if let Some((budget, used)) = shared
+        && crate::toggled!("VICTORY_SHARED_PRESSURE")
+    {
+        let was = SHARED_PRESSURED.load(Ordering::Relaxed);
+        let (pressure, critical) = shared_levels(was, budget, used);
+        SHARED_PRESSURED.store(pressure, Ordering::Relaxed);
+        SHARED_CRITICAL.store(critical, Ordering::Relaxed);
+        if was != pressure {
+            tracing::info!(
+                shared_budget_mib = budget / MIB,
+                shared_use_mib = used / MIB,
+                pressure,
+                "DXGI non-local memory pressure changed"
+            );
+        }
+    }
     let Some(status) = memory_status() else { return };
     let (physical, commit) = (status.ullAvailPhys, status.ullAvailPageFile);
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
-    let was = pressured();
+    let was = PRESSURED.load(Ordering::Relaxed);
     let pressure = next_pressure(was, physical, commit);
     if pressure != was {
         PRESSURED.store(pressure, Ordering::Relaxed);
@@ -228,22 +249,37 @@ pub(crate) fn headroom() -> Option<u64> {
     (bytes != u64::MAX).then_some(bytes)
 }
 
+// As in Cool Fox 821654f: enter at 85%, exit below 75%, and treat 95% as critical.
+fn shared_levels(was: bool, budget: u64, used: u64) -> (bool, bool) {
+    if budget == 0 {
+        return (false, false);
+    }
+    let used = u128::from(used) * 100;
+    let budget = u128::from(budget);
+    (used >= budget * if was { 75 } else { 85 }, used >= budget * 95)
+}
+
 pub(crate) fn pressured() -> bool {
-    PRESSURED.load(Ordering::Relaxed)
+    PRESSURED.load(Ordering::Relaxed) || SHARED_PRESSURED.load(Ordering::Relaxed)
 }
 
 /// True when OS commit headroom is critically low (< 1.5 GiB) or an allocation
 /// just failed with `E_OUTOFMEMORY`, requiring emergency throttling.
 pub(crate) fn critical_commit() -> bool {
     let now = crate::host::coarse_ms();
-    now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) || sample_commit(now) < 1536 * MIB
+    now < RETRY_UPLOAD_AT.load(Ordering::Relaxed)
+        || SHARED_CRITICAL.load(Ordering::Relaxed)
+        || sample_commit(now) < 1536 * MIB
 }
 
 /// Keep a small hot pool through ordinary pressure. Under a real allocation
 /// failure, or with under 512 MiB left, favor returning every unused chunk.
 pub(crate) fn scratch_pressure_limit() -> u64 {
     let now = crate::host::coarse_ms();
-    if !shared_texture_policy() || now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) {
+    if !shared_texture_policy()
+        || SHARED_CRITICAL.load(Ordering::Relaxed)
+        || now < RETRY_UPLOAD_AT.load(Ordering::Relaxed)
+    {
         return 0;
     }
     match sample_commit(now) / MIB {
@@ -270,8 +306,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dxgi_shared_pressure_uses_hysteresis_and_a_critical_threshold() {
+        assert_eq!(shared_levels(false, 100, 84), (false, false));
+        assert_eq!(shared_levels(false, 100, 85), (true, false));
+        assert_eq!(shared_levels(true, 100, 75), (true, false));
+        assert_eq!(shared_levels(true, 100, 74), (false, false));
+        assert_eq!(shared_levels(false, 100, 95), (true, true));
+        assert_eq!(shared_levels(true, 0, 95), (false, false));
+    }
+
+    #[test]
+    fn shared_growth_cannot_spend_past_the_physical_reserve() {
+        let mut growth = SharedGrowth { refresh_at: 0, commit: 4 * GIB, physical: GIB + 32 * MIB };
+        assert!(!growth.admit(64 * MIB, false));
+        assert!(growth.admit(32 * MIB, false));
+        assert!(!growth.admit(1, false));
+        assert!(growth.admit(64 * MIB, true));
+    }
+
+    #[test]
     fn shared_growth_accounts_for_admitted_bytes_and_preserves_bakes() {
-        let mut growth = SharedGrowth { refresh_at: 0, available: 1056 * MIB };
+        let mut growth = SharedGrowth { refresh_at: 0, commit: 1056 * MIB, physical: 2 * GIB };
         assert!(growth.admit(16 * MIB, false));
         assert!(growth.admit(16 * MIB, false));
         assert!(!growth.admit(1, false));
@@ -280,7 +335,7 @@ mod tests {
         assert!(!growth.admit(1, true));
         assert!(!growth.admit(u64::MAX, true));
         assert!(!growth.admit(0, true));
-        assert_eq!(growth.available, 256 * MIB);
+        assert_eq!(growth.commit, 256 * MIB);
     }
 
     #[test]

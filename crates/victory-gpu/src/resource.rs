@@ -1474,6 +1474,139 @@ pub(crate) fn want_level(this: This, first: u32) {
     }
 }
 
+/// Host copies made again elsewhere to empty their block ([`compact`]), and
+/// their bytes, since the start.
+#[cfg(windows)]
+pub(crate) static COMPACTED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+#[cfg(windows)]
+pub(crate) fn compaction_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_COMPACT").is_some_and(|v| v == "1"))
+}
+
+/// While the card is over its budget, the texture blocks with the least in
+/// them are emptied and given back (`crate::pool::drain_blocks`): on an 8 GB
+/// card a world's textures lay thinly over 2.7 GB of blocks with 1.0 GB free
+/// inside them, the card was full, and the driver ran out of memory for its
+/// page tables. With this the blocks came down to 2.0 GB with 0.2 to 0.45 GB
+/// free and 192 blocks (768 MB) went back in the first minute (run cp11,
+/// RTX 5060, 4 MiB blocks). It costs uploads: the copies made again took
+/// about 10 ms of a frame's preparing in two pairs of runs (115 against
+/// 82 ms with 4 MiB blocks, 91 against 81 with 16 MiB), and the driver's
+/// failures on a full card came with it as without. So it is off unless
+/// asked for.
+///
+/// The host copies in those blocks of placed textures the title fills are
+/// let go as [`want_level`] lets go of one with too few levels: the texture
+/// pass makes a new copy where there is room, fills it from title memory,
+/// and flips the slots that show the texture to it when that upload has run
+/// (`crate::descriptor::host::moved`); they show the old copy until then, and
+/// the old one goes when nothing shows it. Blocks that hold a copy that does
+/// not move (of a texture object, one the host wrote, one with a twin) are
+/// left alone. Twice a second, at most `MOVED` bytes of copies each time.
+/// `VICTORY_TEXTURE_COMPACT=1`: on.
+#[cfg(windows)]
+pub(crate) fn compact() {
+    use std::sync::atomic::Ordering::Relaxed;
+    /// Bytes of copies let go at a time.
+    const MOVED: u64 = 24 << 20;
+    /// Bytes of blocks being emptied at a time, and the free bytes in the
+    /// blocks in use under which none is begun.
+    const AT_A_TIME: u64 = 128 << 20;
+    const WORTH_IT: u64 = 192 << 20;
+    if !compaction_enabled() {
+        return;
+    }
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    if now < NEXT.load(Relaxed) {
+        return;
+    }
+    NEXT.store(now + 500, Relaxed);
+    let Some([budget, used, ..]) = crate::host::host().and_then(|h| h.video_memory()) else {
+        return;
+    };
+    if used <= budget {
+        crate::pool::drain_stop();
+        return;
+    }
+    // (Copied out: nothing of ours is locked under the table's lock. A placed
+    // texture's resource stays for the run.)
+    let placed: Vec<(u64, [u32; 14], usize)> = PLACED_TEXTURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|(&(address, desc), &at)| (address, desc, at))
+        .collect();
+    // The blocks that hold a copy that does not move, looked up every two
+    // seconds.
+    static PINNED: std::sync::Mutex<(u64, Option<std::collections::HashSet<usize>>)> = std::sync::Mutex::new((0, None));
+    let pinned = {
+        let mut pinned = PINNED.lock().unwrap_or_else(|e| e.into_inner());
+        if now >= pinned.0 || pinned.1.is_none() {
+            let moves: std::collections::HashSet<usize> = placed.iter().map(|p| p.2).collect();
+            let mut set = std::collections::HashSet::new();
+            // (Under the table's lock: a texture leaves it before it is freed.)
+            let all = textures();
+            for &at in all.iter() {
+                // SAFETY: in the table, whose lock is held.
+                let r = unsafe { &*(at as *const Resource) };
+                if r.host.used.load(Relaxed) == 0 {
+                    continue;
+                }
+                let Ok(made) = r.host.made.try_lock() else { continue };
+                let Some((host, twin)) = made.as_ref() else { continue };
+                if (twin.is_some() || !fills(&r.desc) || crate::texture::host_wrote(at) || !moves.contains(&at))
+                    && let Some(block) = crate::pool::block_of(&host.texture)
+                {
+                    set.insert(block);
+                }
+            }
+            drop(all);
+            *pinned = (now + 2000, Some(set));
+        }
+        pinned.1.clone().unwrap_or_default()
+    };
+    let blocks = crate::pool::drain_blocks(AT_A_TIME, WORTH_IT, &pinned);
+    if blocks.is_empty() {
+        return;
+    }
+    let mut moved = 0u64;
+    for (address, desc, at) in placed {
+        if moved >= MOVED {
+            break;
+        }
+        // SAFETY: kept for the run.
+        let r = unsafe { &*(at as *const Resource) };
+        if r.host.used.load(Relaxed) == 0 || !fills(&r.desc) || crate::texture::host_wrote(at) {
+            continue;
+        }
+        let Ok(mut made) = r.host.made.try_lock() else {
+            continue;
+        };
+        let Some((host, twin)) = made.as_ref() else {
+            continue;
+        };
+        if twin.is_some() || !crate::pool::block_of(&host.texture).is_some_and(|b| blocks.contains(&b)) {
+            continue;
+        }
+        moved += host.bytes;
+        COMPACTED[0].fetch_add(1, Relaxed);
+        COMPACTED[1].fetch_add(host.bytes, Relaxed);
+        // Under the lock, as in `let_go_idle`.
+        crate::texture::unstage(at as This);
+        if let Some(old) = made.take() {
+            REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
+        }
+        drop(made);
+        // The slots that show it are looked at again, and flipped to the new copy.
+        if let Some(len) = placed_bytes(&desc) {
+            crate::descriptor::host::moved(address as usize, len as usize);
+        }
+    }
+}
+
 /// Counts for the memory line: host copies of textures the title fills
 /// alive and their bytes; such copies let go as idle since the start and
 /// their bytes; made again after that and their bytes; and host copies made
@@ -1807,7 +1940,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         let Some(texture) = texture else {
             // A memory-pressure deferral is not a format refusal. The
             // existing texture slot must be able to retry on a later frame.
-            if !pc_texture_deferred() && !crate::residency::upload_refused() {
+            if !pc_texture_deferred() && !crate::residency::upload_refused() && !crate::pool::only_free() {
                 r.host.refused.store(true, Relaxed);
             }
             return None;
@@ -1927,9 +2060,15 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // (`crate::shadow::card_room_kept`) and for the render targets a
         // world makes in its first frame ([`targets_room_kept`]) counts as
         // used.
+        // So is what is kept for native RT ([`crate::dxr::card_room_kept`]:
+        // none without it).
         Some([budget, used, ..]) => {
-            let credited = used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
-                < room_line(budget);
+            let line = room_line(budget);
+            let credited = used.saturating_sub(crate::pool::texture_room())
+                + crate::shadow::card_room_kept()
+                + targets_room_kept()
+                + crate::dxr::card_room_kept(budget, line)
+                < line;
             // The card's memory in use as the system counts it, with what
             // lies free in texture blocks (`VICTORY_ROOM_REAL`, on by default;
             // `=0` as before). The room above takes that free space for room,
@@ -2068,15 +2207,16 @@ fn targets_kept(most: u64, targets: u64, still_ms: u64, settle: u64) -> u64 {
 
 /// What [`room`] weighs now, in MB, for the log: the card's budget, its
 /// use, the free part of the texture blocks, what is kept for card copies
-/// of title buffers and for render targets, and the line. `None` without
+/// of title buffers, for render targets and for native RT, and the line. `None` without
 /// the system's numbers, or under `VICTORY_TEXTURE_BUDGET_MB` (which
 /// weighs the textures' own bytes instead).
 #[cfg(windows)]
-pub(crate) fn room_terms(memory: Option<[u64; 4]>) -> Option<[u64; 6]> {
+pub(crate) fn room_terms(memory: Option<[u64; 4]>) -> Option<[u64; 7]> {
     if std::env::var_os("VICTORY_TEXTURE_BUDGET_MB").is_some() {
         return None;
     }
     let [budget, used, ..] = memory?;
+    let line = room_line(budget);
     Some(
         [
             budget,
@@ -2084,7 +2224,8 @@ pub(crate) fn room_terms(memory: Option<[u64; 4]>) -> Option<[u64; 6]> {
             crate::pool::texture_room(),
             crate::shadow::card_room_kept(),
             targets_room_kept(),
-            room_line(budget),
+            crate::dxr::card_room_kept(budget, line),
+            line,
         ]
         .map(|bytes| bytes >> 20),
     )
@@ -2111,6 +2252,8 @@ pub(crate) fn log_graphics_memory() {
         texture_queue_line_mib = room_line(texture_budget) >> 20,
         upscaler_raw_line_mib = ?upscaler_room_line(texture_budget).map(|line| line >> 20),
         dlss_reserve_added_mib = crate::dlss_budget::reduction() >> 20,
+        local_pool_reusable_mib = crate::pool::texture_room() >> 20,
+        dlss_local_retirement_scheduled_mib = DLSS_LOCAL_RETIREMENT.load(Relaxed) >> 20,
         game_filled_textures_mib = (textures + crate::tiles::given_total()) >> 20,
         render_targets_and_twins_mib = HOST_TEXTURES[1].load(Relaxed).saturating_sub(textures) >> 20,
         texture_staging_mib = crate::texture::live_staging_bytes() >> 20,
@@ -2488,17 +2631,17 @@ pub(crate) fn let_go_idle() {
     static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let keep = *KEEP
         .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
-    let recovery_target = |[budget, used, ..]: [u64; 4]| {
+    let recovery_target = memory.and_then(|[budget, used, ..]| {
         upscaler_room_line(budget).filter(|&line| used > line && crate::dlss_budget::reduction() > 0)
-    };
-    let (idle_ms, most) = match memory.map(|sample| (sample, recovery_target(sample))) {
-        Some(([budget, used, ..], Some(target))) => {
+    });
+    let (idle_ms, most) = match (memory, recovery_target) {
+        (Some([budget, used, ..]), Some(target)) => {
             // Release unused copies behind their normal lifetime checks.
             // Bound the work per sweep while the heap retirements catch up.
             let (idle, _) = crate::host::vram_keep_below(budget, used, target);
             (idle, used.saturating_sub(target).min(128 << 20))
         }
-        Some(([budget, used, ..], _)) if keep => {
+        (Some([budget, used, ..]), _) if keep => {
             let used = used.saturating_sub(crate::pool::texture_room())
                 + crate::shadow::card_room_kept()
                 + targets_room_kept();
@@ -2559,7 +2702,9 @@ pub(crate) fn let_go_idle() {
         let gone = {
             let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
             let idle = made.as_ref().is_some_and(|(host, _)| {
-                crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
+                // A shared copy cannot contribute to a local VRAM recovery.
+                (recovery_target.is_none() || !host.in_pc)
+                    && crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
                     && std::sync::Arc::strong_count(host) == 1
                     && crate::host::references(&host.texture) == 1
             });
@@ -2591,6 +2736,9 @@ pub(crate) fn let_go_idle() {
             crate::host::retire(host);
         }
     }
+    if recovery_target.is_some() {
+        DLSS_LOCAL_RETIREMENT.fetch_add(bytes, Relaxed);
+    }
     back_to_card(&all, memory);
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
@@ -2618,8 +2766,10 @@ fn back_to_card(all: &std::collections::BTreeSet<usize>, memory: Option<[u64; 4]
     let promotion_room = memory
         .filter(|&[budget, ..]| promote && budget != 0)
         .map_or(0, |[budget, used, ..]| {
-            let used = used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept();
-            back_room(room_line(budget), used)
+            let credited = used.saturating_sub(crate::pool::texture_room())
+                + crate::shadow::card_room_kept()
+                + targets_room_kept();
+            promotion_bytes(room_line(budget), credited, upscaler_room_line(budget), used)
         });
     let pressure = crate::residency::shared_texture_policy() && crate::residency::critical_commit();
     let (limit, idle_ms, idle_frames) = pc_trim_plan(promotion_room, pressure);
@@ -2701,6 +2851,18 @@ fn pc_trim_plan(promotion_room: u64, pressure: bool) -> (u64, u64, u64) {
         (promotion_room, 2_000, 4)
     }
 }
+
+/// A promotion must also fit the upscaler's raw usage limit. Free space
+/// inside texture blocks is already charged to DXGI and cannot satisfy
+/// Streamline's allocation.
+#[cfg(any(windows, test))]
+fn promotion_bytes(line: u64, credited: u64, raw_line: Option<u64>, used: u64) -> u64 {
+    let room = back_room(line, credited);
+    raw_line.map_or(room, |limit| room.min(limit.saturating_sub(used)))
+}
+
+#[cfg(windows)]
+static DLSS_LOCAL_RETIREMENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// What [`back_to_card`] may let go at one look: up to 64 MB while the
 /// card's use, weighed as [`room`] weighs it, is under its line, and nothing
@@ -3196,6 +3358,9 @@ fn host_texture_as(
             )
         });
         return Some(t);
+    }
+    if crate::pool::only_free() {
+        return None;
     }
     if pc && crate::residency::shared_texture_policy() {
         // The pool above first tries already committed memory. Only charge
@@ -3858,9 +4023,8 @@ pub(crate) fn placed_bytes(desc: &[u32; 14]) -> Option<u64> {
 
 /// The resource [`texture_at`] made for a texture placed at `address` with
 /// the description `desc`, if it has made one: never made here (for the
-/// frame listing, which must not count as a use; and for the texture pass,
-/// which only asks about a texture already made).
-#[cfg(windows)]
+/// frame listing, which must not count as a use).
+#[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn texture_at_made(address: u64, desc: &[u32; 14]) -> Option<This> {
     let mut key = *desc;
     key[1] = 0;
@@ -5603,6 +5767,18 @@ float4 lit() : SV_Target { return 1.0; }
         }
         assert!(!pc_texture_required());
         assert!(!pc_texture_deferred());
+    }
+
+    #[test]
+    fn shared_texture_promotion_respects_raw_dlss_headroom() {
+        const MIB: u64 = 1 << 20;
+        let line = 9000 * MIB;
+        assert_eq!(promotion_bytes(line, line - 80 * MIB, None, line), 64 * MIB);
+        assert_eq!(promotion_bytes(line, line - 80 * MIB, Some(line), line), 0);
+        assert_eq!(
+            promotion_bytes(line, line - 80 * MIB, Some(line), line - 16 * MIB),
+            16 * MIB
+        );
     }
 
     /// L0 copies come back once use is under the line, not a tenth of the

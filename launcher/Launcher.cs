@@ -481,6 +481,10 @@ namespace Foxhound
                     "AMD FSR 3: frames between the title's made in the game from its depth and motion vectors, with the picture without the interface (any card; on the Series X profile it needs DLSS upscaling, and choosing it sets DLSS to Balanced). Needs AMD's FidelityFX files (amd_fidelityfx_loader_dx12.dll and amd_fidelityfx_framegeneration_dx12.dll from AMD's FidelityFX SDK, MIT licence) in a fidelityfx folder beside victory.exe. On the development PC: about 27 rendered and 54 shown a second, smoother, but with artefacts where frames differ most at this base rate (rain, hard edges such as binocular and letterbox borders, thin details); with DLSS Quality the whole PC froze after a few minutes of busy play, with Balanced not in 14 minutes. " +
                     "Lossless Scaling: the game is set up for the Lossless Scaling app's frame generation, which you start yourself (LSFG, X2 or Adaptive, then Scale and click the game): borderless full screen, DLSS Frame Generation off, frames shown at the next refresh. It sees the finished picture, so the interface and small bright details can smear, and it shares the card with the game: on the development PC busy scenes fell to 15 rendered and 30 shown a second. This choice sets the game up as in the one session that did not freeze there (a window, DLSS Balanced, 2.5 GB of the card left to the app, our helper threads at normal priority); with DLSS Quality and full screen two sessions froze the whole PC. " +
                     "Experimental: reports of the title stopping at its first loading with DLSS on: with the 60 fps frame rate (RTX 4090, RTX 5070 Ti), and with 30 fps on a PC whose memory for programs (RAM and page file) was nearly used up (RTX 5070, issue #9)."),
+                new Opt("raytracing", "Ray tracing", false, "0",
+                    new string[] { "0", "1" },
+                    new string[] { "Off", "Hardware DXR 1.1 (experimental)" },
+                    "Hardware ray tracing for lighting, shadows and reflections. Requires DirectX Raytracing tier 1.1. Takes effect after restart, uses additional VRAM and turns off the launcher's frame generation for that run."),
                 new Opt("display", "Display", false, "fullscreen",
                     new string[] { "fullscreen", "borderless", "windowed" },
                     new string[] { "Fullscreen (borderless, fills the monitor)", "Borderless window", "Window with a title bar (shows fps)" },
@@ -565,6 +569,8 @@ namespace Foxhound
             "VICTORY_KEEP_SHOWN", "VICTORY_AMBIENT_MISS_DEPTH", "VICTORY_PARTLY_CLAMP", "VICTORY_MESH_ONE_DIM", "VICTORY_MARK_KEY", "VICTORY_LAND_THREADS",
         };
 
+        public static bool RayTracing(Store s) { return s.Get("raytracing", "0") == "1"; }
+
         public static bool SeriesS(Store s) { return s.Get("resolution", "1440") == "1080"; }
 
         public static readonly string CaptureDir = Path.Combine(Store.Dir, "captures");
@@ -604,13 +610,26 @@ namespace Foxhound
             // nonempty heaps. Pack new allocations before trying smaller heaps.
             if (res == "1440" && card.Nvidia && card.Rtx50 && card.Gb >= 11 && card.Gb <= 12.5)
                 env["VICTORY_POOL_PACK"] = "1";
+            bool rayTracing = RayTracing(s);
+            env["VICTORY_NATIVE_RT"] = rayTracing ? "1" : "0";
+            string fg = rayTracing ? "0" : s.Get("framegen", "0");
+            if (rayTracing)
+            {
+                env["VICTORY_NATIVE_RT_DECODE"] = "1";
+                env["VICTORY_NATIVE_RT_NORMALS"] = "1";
+                env["VICTORY_NATIVE_RT_FACE"] = "decode+plain";
+                env["VICTORY_AMBIENT_SPECULAR"] = "0";
+                env["VICTORY_FRAMEGEN"] = "0";
+                env["VICTORY_FSR_FRAMEGEN"] = "0";
+                // Hardware RT can read geometry written by the GPU later through title memory.
+                env["VICTORY_WC_NO_BACK"] = "0";
+            }
             string dlss = s.Get("dlss", "balanced");
             if (dlss != "off" && DlssUsable(s, card))
             {
                 env["VICTORY_DLSS"] = "1";
                 env["VICTORY_DLSS_MODE"] = dlss;
                 env["VICTORY_STREAMLINE_DIR"] = StreamlineDir(s);
-                string fg = s.Get("framegen", "0");
                 if (fg == "1" || fg == "3" || fg == "4")
                 {
                     env["VICTORY_FRAMEGEN"] = "1";
@@ -633,14 +652,14 @@ namespace Foxhound
             // for 1, 3 and 4), borderless full screen, and frames shown at the next refresh, so its capture of the
             // window gets whole frames.
             // AMD FSR 3 frame generation (the layer checks AMD's signatures; without the files it stays off and says so).
-            if (s.Get("framegen", "0") == "fsr")
+            if (fg == "fsr")
             {
                 env["VICTORY_FSR_FRAMEGEN"] = "1";
                 // Generation kept inside the picture, the letterbox and binocular bars cleared (VIctory-NVIDIA 12e9a1c9).
                 env["VICTORY_FG_RECT"] = "auto";
                 env["VICTORY_FG_BARS_CLEAR"] = "1";
             }
-            if (s.Get("framegen", "0") == "lossless")
+            if (fg == "lossless")
             {
                 // As in the one Lossless Scaling session that did not freeze the development PC (2026-11-30): a window
                 // (the app scales it), our helper threads at normal priority, frames at the next refresh, and 2.5 GB of
@@ -921,11 +940,14 @@ namespace Foxhound
         public static void Fit(Form f)
         {
             float k = Dpi / 96f;
-            if (Math.Abs(k - 1f) < 0.01f) return;
             Point at = f.Location;
             Size before = f.ClientSize;
-            f.Scale(new SizeF(k, k));
-            f.Location = at;
+            if (Math.Abs(k - 1f) >= 0.01f)
+            {
+                f.Scale(new SizeF(k, k));
+                f.Location = at;
+            }
+            else k = 1f;
             // Windows keeps a window within the screen: what does not fit is reached by scrolling.
             Size full = new Size((int)Math.Round(before.Width * k), (int)Math.Round(before.Height * k));
             Rectangle work = Screen.FromPoint(at).WorkingArea;
@@ -1049,8 +1071,7 @@ namespace Foxhound
             }
             bool dlss = Settings.DlssUsable(store, card);
             boxes["dlss"].Enabled = dlss;
-            // (Lossless Scaling needs no DLSS: the choice stays open on every card.)
-            boxes["framegen"].Enabled = true;
+            boxes["framegen"].Enabled = !Settings.RayTracing(store);
             boxes["build"].Enabled = Settings.DiagThere();
             filling = false;
         }
@@ -1070,6 +1091,7 @@ namespace Foxhound
             if (o.Key == "dlss" && !Settings.DlssUsable(store, card) || o.Key == "framegen" && !Settings.DlssUsable(store, card) && store.Get("framegen", "0") != "lossless")
                 more = Settings.SeriesS(store) ? " (Not with the Series S profile.)"
                     : !card.Nvidia && card.Gb > 0 ? " (No NVIDIA card found.)" : " (Set the Streamline folder in the launcher window first.)";
+            if (o.Key == "framegen" && Settings.RayTracing(store)) more = " (Paused while hardware ray tracing is selected.)";
             Hint.Text = o.Hint + more;
         }
 

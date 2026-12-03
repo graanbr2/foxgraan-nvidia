@@ -12,6 +12,10 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 use super::{VIEW_TAG, View, view_at};
+
+/// Opt-in native RT: slots holding a title TLAS view ([`native::Slots`]).
+#[cfg(windows)]
+mod native;
 use crate::host::host;
 
 fn resource_ptr(resource: &ID3D12Resource) -> usize {
@@ -154,6 +158,15 @@ pub(crate) struct HostHeap {
     written: Vec<std::sync::atomic::AtomicU32>,
     /// The record (view index and generation) each slot was last made from.
     made: Made,
+    /// Opt-in native RT (`VICTORY_NATIVE_RT=1`): the slots holding a title
+    /// TLAS view; never made without the sidecar.
+    native_slots: std::sync::OnceLock<native::Slots>,
+    /// Opt-in native RT hit normals (`VICTORY_NATIVE_RT_NORMALS=1`): where
+    /// the instance table of the TLAS each slot's descriptor names starts
+    /// (`victory_shader::emit::SLOT_HIT_TABLES`): an upload buffer of
+    /// `SLOT_STRIDES_COUNT` dwords, its GPU address and its mapping. Made
+    /// on first use ([`HostHeap::hit_tables`]).
+    hit_tables: std::sync::OnceLock<Option<(ID3D12Resource, u64, usize)>>,
     /// The same for a slot whose descriptor is made and stays (else 0): what
     /// [`HostHeap::mirror`] asks first, without the lock. Changed under it.
     quick: Vec<std::sync::atomic::AtomicU64>,
@@ -529,6 +542,33 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
     // SAFETY: a slot of our heap, a live texture.
     unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
     Some(texture.clone())
+}
+
+/// Gives a pending block-compressed SRV the same neutral sample as a deferred
+/// upload. Zero-filled samples can appear green in a material that decodes
+/// centered chroma. Other view formats retain their typed nulls.
+fn streaming_fallback(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
+    let format = match view {
+        View::Shader(_, Some(desc)) => DXGI_FORMAT(desc[0] as i32),
+        View::Placed(false, resource, desc) if resource[0] != 1 => DXGI_FORMAT(desc[0] as i32),
+        _ => DXGI_FORMAT_UNKNOWN,
+    };
+    match format {
+        DXGI_FORMAT_BC1_UNORM
+        | DXGI_FORMAT_BC1_UNORM_SRGB
+        | DXGI_FORMAT_BC2_UNORM
+        | DXGI_FORMAT_BC2_UNORM_SRGB
+        | DXGI_FORMAT_BC3_UNORM
+        | DXGI_FORMAT_BC3_UNORM_SRGB
+        | DXGI_FORMAT_BC4_UNORM
+        | DXGI_FORMAT_BC5_UNORM
+        | DXGI_FORMAT_BC7_UNORM
+        | DXGI_FORMAT_BC7_UNORM_SRGB => neutral_for(view, at),
+        _ => {
+            null_for(view, at);
+            None
+        }
+    }
 }
 
 static FLIPS: Mutex<Vec<Flip>> = Mutex::new(Vec::new());
@@ -910,6 +950,32 @@ pub(crate) fn page_written(at: usize, len: usize) {
         ranges.clear();
     }
     ranges.push((start, end));
+}
+
+/// Title memory whose placed textures' host copies were let go to be made
+/// again in another block (`crate::resource::compact`), until a texture pass
+/// takes the ranges ([`moved`]).
+static MOVED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
+/// The slots (heap, index) that still show such a copy: the pass makes the
+/// new one, uploads it, and flips the slot to it when the upload has run, as
+/// for a slot that shows the texture by another view
+/// (`HostHeap::texture_slot_shows_other`). Left to itself a slot made from
+/// the same view kept the old copy for good, and with it the block.
+static MOVED_SLOTS: Mutex<Option<std::collections::HashSet<(usize, u32)>>> = Mutex::new(None);
+
+/// The slots (heap, index) with a flip recorded to the new copy of such a
+/// texture: [`HostHeap::texture_slots_flip`] leaves a slot that shows the
+/// flip's view as it is, and such a slot does, from the old copy.
+static MOVED_FLIPS: Mutex<Option<std::collections::HashSet<(usize, u32)>>> = Mutex::new(None);
+
+/// The host copy of the placed texture in title memory `[at, at + len)` was
+/// let go to be made again elsewhere ([`MOVED`]).
+pub(crate) fn moved(at: usize, len: usize) {
+    let mut ranges = MOVED.lock().unwrap_or_else(|e| e.into_inner());
+    if ranges.len() < 1 << 16 {
+        ranges.push((at as u64, at.saturating_add(len) as u64));
+    }
 }
 
 /// Title memory the runtime mapped, unmapped or is about to write since a
@@ -2489,6 +2555,8 @@ impl HostHeap {
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
                 .collect(),
             made: Made::new(count as usize),
+            native_slots: std::sync::OnceLock::new(),
+            hit_tables: std::sync::OnceLock::new(),
             quick: (0..count).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
             copied: Mutex::new(Vec::new()),
             waiting: Mutex::default(),
@@ -2911,6 +2979,27 @@ impl HostHeap {
     pub(crate) fn texture_slots_remapped(&self, frame: u64) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
         self.texture_slots_page_written(frame);
+        // The slots of copies let go to empty their block ([`moved`]): due,
+        // and flipped to the new copy when it is filled.
+        let moved = std::mem::take(&mut *MOVED.lock().unwrap_or_else(|e| e.into_inner()));
+        if !moved.is_empty() {
+            let mut slots: Vec<u32> = {
+                let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+                moved.iter().flat_map(|&(start, end)| placed.slots_in(start, end)).collect()
+            };
+            slots.sort_unstable();
+            slots.dedup();
+            let heap = std::ptr::from_ref(self) as usize;
+            MOVED_SLOTS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert_with(Default::default)
+                .extend(slots.iter().map(|&slot| (heap, slot)));
+            let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+            for &slot in &slots {
+                textures.changed(slot, frame, frame + 1);
+            }
+        }
         let mut ranges = std::mem::take(&mut *REMAPPED.lock().unwrap_or_else(|e| e.into_inner()));
         if ranges.is_empty() {
             return 0;
@@ -3184,7 +3273,7 @@ impl HostHeap {
             };
             if let Some(kept) = make(&view, self.at(slot)) {
                 self.put(slot);
-                self.keep(slot, kept);
+                self.keep_view(slot, &view, kept);
                 remade += 1;
             }
         }
@@ -3232,8 +3321,25 @@ impl HostHeap {
         true
     }
 
-    /// Whether host slot `index` shows the placed texture the title's record
-    /// at `handle` views, by an earlier view of it.
+    /// Whether slot `index` still shows a host copy that was let go to be
+    /// made again elsewhere ([`MOVED_SLOTS`]).
+    pub(crate) fn texture_slot_moved(&self, index: u32) -> bool {
+        let slots = MOVED_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        slots.as_ref().is_some_and(|s| s.contains(&(std::ptr::from_ref(self) as usize, index)))
+    }
+
+    /// A flip of slot `index` to the new copy was recorded: it is no longer
+    /// [`Self::texture_slot_moved`], and its flip is made although the slot
+    /// shows that very view ([`MOVED_FLIPS`]).
+    pub(crate) fn texture_slot_moved_done(&self, index: u32) {
+        let slot = (std::ptr::from_ref(self) as usize, index);
+        if let Some(slots) = MOVED_SLOTS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            slots.remove(&slot);
+        }
+        MOVED_FLIPS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(slot);
+    }
+
+    /// Whether slot `index` shows an earlier view of the placed texture at `handle`.
     pub(crate) fn texture_slot_shows_other(&self, index: u32, handle: u64) -> bool {
         let key = record_key(handle);
         let Some(shown) = self.made.get(index) else {
@@ -3465,7 +3571,7 @@ impl HostHeap {
                 self.quick_is(index, 0);
                 self.clear_twin(index);
                 self.made.set(index, key);
-                self.keep(index, kept);
+                self.keep_view(index, &view, kept);
                 (true, stale)
             } else {
                 (false, stale)
@@ -3502,12 +3608,20 @@ impl HostHeap {
         }
         let mut flipped = 0;
         let mut late_flipped = 0;
+        let own_heap = std::ptr::from_ref(self) as usize;
         for f in ready {
             let _made = self.made.lock(f.index);
             let Some(shown) = self.made.get(f.index) else {
                 continue;
             };
-            if shown == f.key {
+            // (One that shows the view from a copy let go to empty its
+            // block is made again all the same: from the new copy.)
+            let moved = crate::resource::compaction_enabled() && MOVED_FLIPS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_mut()
+                .is_some_and(|m| m.remove(&(own_heap, f.index)));
+            if shown == f.key && !moved {
                 continue;
             }
             // Written again since, or made null: that write is in the queue.
@@ -3538,7 +3652,7 @@ impl HostHeap {
                 let was = shown;
                 self.quick_is(f.index, 0);
                 self.made.set(f.index, f.key);
-                self.keep(f.index, kept);
+                self.keep_view(f.index, &view, kept);
                 #[cfg(feature = "diagnostics")]
                 if f.late.is_some() && was != 0 {
                     same_bytes(was, f.key);
@@ -3575,8 +3689,8 @@ impl HostHeap {
         }
     }
 
-    /// Makes host slot `index` null again, as it is before its view is
-    /// made: a null view of the kind it held. Under its lock ([`Made`]).
+    /// Drops the made view and publishes a fallback of its kind. Under its
+    /// lock ([`Made`]).
     fn unmake(&self, index: u32) {
         self.quick_is(index, 0);
         let Some(key) = self.made.get(index) else {
@@ -3586,14 +3700,18 @@ impl HostHeap {
         if key == 0 {
             return;
         }
-        match view_at(key as u32, (key >> 32) as u32) {
-            Some(view) => null_for(&view, self.at(index)),
-            None => null_view(self.at(index)),
-        }
+        let at = self.at(index);
+        let kept = match view_at(key as u32, (key >> 32) as u32) {
+            Some(view) => streaming_fallback(&view, at),
+            None => {
+                null_view(at);
+                None
+            }
+        };
         self.put(index);
         self.clear_twin(index);
         self.write_stride(index, 0);
-        self.keep(index, None);
+        self.keep(index, kept);
     }
 
     /// The slots [`HostHeap::note_buffer`] found stale for slot `index`, with
@@ -3962,6 +4080,9 @@ impl HostHeap {
                 continue;
             };
             let end = (at + n).min(self.dynamic) as usize;
+            if let Some(native) = self.native_slots.get() {
+                native.release(first, self.count + end as u32);
+            }
             if let Some(slots) = guard.1.get_mut(at as usize..end) {
                 total_given += slots.iter().filter(|taken| **taken).count() as u32;
                 slots.fill(false);
@@ -3989,7 +4110,7 @@ impl HostHeap {
         self.put(index);
         self.twin_made(index, kept.is_some() && twinned(view));
         self.write_stride(index, if kept.is_some() { view_stride_word(view) } else { 0 });
-        self.replace_kept(index, kept.flatten())
+        self.replace_kept_view(index, view, kept.flatten())
     }
 
     /// Makes slot `index` (a dynamic one) the view the record `words` names,
@@ -4049,7 +4170,7 @@ impl HostHeap {
                     self.clear_twin(index);
                 }
                 self.write_stride(index, made.stride_word);
-                if let Some(old) = self.replace_kept_ref(index, made.kept.as_ref()) {
+                if let Some(old) = self.replace_kept_ref_view(index, &made.view, made.kept.as_ref()) {
                     batch.retired.push(old);
                 }
                 let view = need_view(made.listed).then(|| made.view.clone());
@@ -4195,10 +4316,30 @@ impl HostHeap {
         }
     }
 
+    /// [`HostHeap::keep`] without forgetting a native TLAS slot.
+    fn keep_resource(&self, index: u32, resource: Option<ID3D12Resource>) {
+        if let Some(old) = self.replace_kept_only(index, resource) {
+            crate::host::retire_resource(old);
+        }
+    }
+
     /// Replaces slot `index`'s retained resource with `resource` and returns
     /// the previously held resource if replaced (without retiring if the raw
     /// COM pointer matches).
     fn replace_kept(&self, index: u32, resource: Option<ID3D12Resource>) -> Option<ID3D12Resource> {
+        self.forget_native(index);
+        self.replace_kept_only(index, resource)
+    }
+
+    /// Opt-in native RT: slot `index` no longer holds a title TLAS view.
+    fn forget_native(&self, index: u32) {
+        if let Some(native) = self.native_slots.get() {
+            native.forget(index);
+        }
+    }
+
+    /// [`HostHeap::replace_kept`] without forgetting a native TLAS slot.
+    fn replace_kept_only(&self, index: u32, resource: Option<ID3D12Resource>) -> Option<ID3D12Resource> {
         let slot = self.kept.get(index as usize)?;
         let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
         // The same again: nothing to retire.
@@ -4214,6 +4355,7 @@ impl HostHeap {
     /// Borrow a resource and retain it only when the slot's owner changes
     /// it. Callers already serialize writes to the descriptor itself.
     fn replace_kept_ref(&self, index: u32, resource: Option<&ID3D12Resource>) -> Option<ID3D12Resource> {
+        self.forget_native(index);
         let ptr = resource.map_or(0, resource_ptr);
         let kept_raw = self.kept_raw.get(index as usize)?;
         if kept_raw.load(Ordering::Acquire) == ptr {
@@ -4733,23 +4875,30 @@ impl HostHeap {
             }
             #[cfg(feature = "diagnostics")]
             if !self.sampler && is_texture_view(&view) {
-                note_before(index, shown, if later { "null, waits" } else { "at once" });
+                note_before(index, shown, if later { "fallback, waits" } else { "at once" });
             }
             self.quick_is(index, 0);
             self.made.set(index, if later { 0 } else { key });
-            let kept = if later {
+            let made = if later {
                 None
             } else {
                 make_twinned(&view, self.at(index), self.twin(index))
             };
-            if kept.is_none() && !self.sampler {
-                null_for(&view, self.at(index));
-            }
-            if kept.is_some() || !self.sampler {
+            let has_view = made.is_some();
+            let kept = match made {
+                Some(kept) => kept,
+                None if self.sampler => None,
+                None if waiting.is_some() => streaming_fallback(&view, self.at(index)),
+                None => {
+                    null_for(&view, self.at(index));
+                    None
+                }
+            };
+            if has_view || !self.sampler {
                 self.put(index);
             }
-            self.twin_made(index, kept.is_some() && twinned(&view));
-            self.keep(index, kept.flatten());
+            self.twin_made(index, has_view && twinned(&view));
+            self.keep_view(index, &view, kept);
             self.quick_is(index, if later { 0 } else { key });
             drop(held);
             self.unmake_stale(index, stale);
@@ -5557,6 +5706,46 @@ fn constant_bytes(size: u32) -> u32 {
     size.min(LARGEST).next_multiple_of(256)
 }
 
+/// Opt-in native RT: an acceleration-structure SRV of `target` at `at`.
+/// Native RTAS descriptors have no pResource; the address is carried by the
+/// SRV union, and the slot keeps the resource (and with it its BLAS pins).
+/// (aleksesipenko/VIctory-RTX 32a6462, GPL-3.0.)
+pub(crate) fn tlas_srv(dev: &ID3D12Device, target: &ID3D12Resource, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_UNKNOWN,
+        ViewDimension: D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            RaytracingAccelerationStructure: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV {
+                // SAFETY: a live buffer.
+                Location: unsafe { target.GetGPUVirtualAddress() },
+            },
+        },
+    };
+    // SAFETY: a slot of our heap; a null resource with an RTAS description.
+    unsafe { dev.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at) };
+}
+
+/// Opt-in native RT: the guest TLAS address a title structure view names
+/// (only with `VICTORY_NATIVE_RT=1`; otherwise the view is made as before).
+fn native_tlas(view: &View) -> Option<u64> {
+    match view {
+        View::Shader(0, Some(d))
+            if d[1] == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32 && crate::dxr::requested() =>
+        {
+            Some(u64::from(d[4]) | u64::from(d[5]) << 32)
+        }
+        _ => None,
+    }
+}
+
+/// Opt-in native RT: the sidecar's empty TLAS at `at`.
+fn empty_tlas_srv(host: &crate::host::Host, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
+    let empty = host.dxr.as_ref()?.srv(0)?;
+    tlas_srv(&host.device, &empty, at);
+    Some(empty)
+}
+
 /// Makes the host descriptor for `view` at `at`: the host resource it
 /// views, or `None` if it cannot.
 fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
@@ -5573,6 +5762,22 @@ fn make_twinned(
 ) -> Option<Kept> {
     let host = host()?;
     let device = &host.device;
+    // Opt-in native RT: a title TLAS view becomes the sidecar's TLAS of the
+    // same guest address (the empty one until it is built).
+    if let Some(key) = native_tlas(view) {
+        let target = if key != 0
+            && let Some(target) = host.dxr.as_ref()?.srv(key)
+        {
+            tlas_srv(device, &target, at);
+            target
+        } else {
+            if key != 0 {
+                crate::dxr::note_empty_tlas_fallback(key);
+            }
+            empty_tlas_srv(host, at)?
+        };
+        return Some(Some(target));
+    }
     match view {
         &View::Constant(address, size) => {
             let shadow = crate::shadow::find(address, u64::from(size))?;
@@ -6268,6 +6473,14 @@ fn null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 /// A texture view that reads zeros with the dimension (and mip and array
 /// counts) of the title's description `words`; 2D if it names none.
 fn null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    // (opt-in native RT: a structure's view reads the empty TLAS)
+    if words[1] == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32
+        && crate::dxr::requested()
+        && let Some(host) = host()
+        && empty_tlas_srv(host, at).is_some()
+    {
+        return;
+    }
     const TEXTURES: std::ops::RangeInclusive<u32> = 2..=10;
     if !TEXTURES.contains(&words[1]) {
         return null_view(at);
@@ -7741,6 +7954,32 @@ mod tests {
         }
     }
 
+    #[test]
+    fn invalidated_compressed_texture_slots_keep_a_neutral_stand_in() {
+        let Some(host) = host() else { return };
+        let heap = HostHeap::new(false, 4).expect("a descriptor heap");
+        let fallback = neutral().expect("the neutral texture");
+        let srv = |format: DXGI_FORMAT, dimension: D3D12_SRV_DIMENSION| {
+            View::Shader(0, Some([format.0 as u32, dimension.0 as u32, 5768, 0, 0, 1, 0, 1, 0, 0]))
+        };
+        for (view, expected) in [
+            (srv(DXGI_FORMAT_BC3_UNORM, D3D12_SRV_DIMENSION_TEXTURE2D), Some(fallback)),
+            (srv(DXGI_FORMAT_BC5_UNORM, D3D12_SRV_DIMENSION_TEXTURE2DARRAY), Some(fallback)),
+            (srv(DXGI_FORMAT_R8G8B8A8_UINT, D3D12_SRV_DIMENSION_TEXTURE2D), None),
+        ] {
+            let [record, generation] = super::super::words_for(view);
+            let key = u64::from(record) | (u64::from(generation) << 32);
+            let _slot = heap.made.lock(1);
+            heap.made.set(1, key);
+            heap.unmake(1);
+            assert!(heap.shows_none(1));
+            assert_eq!(heap.kept_in(1).as_ref(), expected);
+        }
+        // SAFETY: a plain device query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+    }
+
+    /// Memory past the levels a slot's view shows is not its texture's.
     #[test]
     fn dynamic_slots_are_held_until_released() {
         let Some(heap) = HostHeap::new(false, 4) else {

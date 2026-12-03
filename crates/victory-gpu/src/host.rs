@@ -37,6 +37,10 @@ pub(crate) fn texture_state(state: u32) -> u32 {
 const RTV_RING: u32 = 1024;
 
 pub(crate) struct Host {
+    /// Opt-in native RT (`VICTORY_NATIVE_RT=1`): the DXR 1.1 sidecar that
+    /// mirrors the title's acceleration structures as host BLAS/TLAS
+    /// ([`crate::dxr`]); `None` by default.
+    pub(crate) dxr: Option<crate::dxr::Sidecar>,
     pub(crate) device: ID3D12Device,
     queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
@@ -457,15 +461,17 @@ fn sweep() {
     }
     #[cfg(feature = "diagnostics")]
     crate::book::check();
-    crate::residency::refresh();
+    let memory = host().and_then(|h| h.video_memory());
+    crate::residency::refresh(memory.map(|[_, _, budget, used]| (budget, used)));
     if crate::residency::pressured() {
         trim_spare_chunks(crate::residency::scratch_pressure_limit());
     }
-    crate::pool::room(host().and_then(|h| h.video_memory()));
+    crate::pool::room(memory);
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
     crate::resource::let_go_idle();
+    crate::resource::compact();
 }
 
 /// The number of the newest submission begun, and of the newest of which all
@@ -929,9 +935,9 @@ pub(crate) static ALIVE: [std::sync::atomic::AtomicU64; 8] = [const { std::sync:
 /// makes at its start).
 pub(crate) static LISTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
-/// The process's private bytes (diagnostics: around the making of lists).
-#[cfg(feature = "diagnostics")]
-fn private_bytes() -> u64 {
+/// The process's private bytes (diagnostics: around the making of lists;
+/// and the opt-in native RT sidecar's log, `crate::dxr`).
+pub(crate) fn private_bytes() -> u64 {
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut c = PROCESS_MEMORY_COUNTERS {
@@ -1192,7 +1198,22 @@ fn create() -> windows::core::Result<Host> {
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
         tracing::info!(software, "host D3D12 device ready");
+        // (only with `VICTORY_NATIVE_RT=1`; aleksesipenko/VIctory-RTX 32a6462)
+        let dxr = if crate::dxr::requested() {
+            Some(
+                crate::dxr::Sidecar::new(&device, &queue, adapter.as_ref()).map_err(|why| {
+                    tracing::error!(why, "could not initialize native RT");
+                    windows::core::Error::new(
+                        windows::Win32::Foundation::E_FAIL,
+                        format!("native RT (VICTORY_NATIVE_RT=1): {why}"),
+                    )
+                })?,
+            )
+        } else {
+            None
+        };
         Ok(Host {
+            dxr,
             device,
             queue,
             fence,
@@ -1215,7 +1236,69 @@ fn create() -> windows::core::Result<Host> {
     }
 }
 
+/// Opt-in native RT: the sidecar and the builder batches of a submission's
+/// list parts, by the address of each part's command list.
+struct DxrSend<'a> {
+    side: &'a crate::dxr::Sidecar,
+    batches: std::collections::HashMap<usize, std::sync::Arc<[crate::dxr::Work]>>,
+}
+
 impl Host {
+    /// [`DxrSend`] for the parts `runs`, if the sidecar is on; collects what
+    /// its earlier work finished first. (aleksesipenko/VIctory-RTX 32a6462.)
+    fn dxr_send(&self, runs: &[&HostList]) -> Option<DxrSend<'_>> {
+        let side = self.dxr.as_ref()?;
+        side.collect();
+        let batches = runs
+            .iter()
+            .filter_map(|r| {
+                let work = r.deferred().dxr.clone()?;
+                let list = r.list.cast::<ID3D12CommandList>().ok()?;
+                Some((list.as_raw() as usize, work))
+            })
+            .collect();
+        Some(DxrSend { side, batches })
+    }
+
+    /// Sends `group` on the direct queue. With the native RT sidecar
+    /// ([`DxrSend`]): each part that ends with a builder batch closes a
+    /// call, the sidecar's builds of that batch go right behind it on the same
+    /// queue, and the title's RTAS descriptor slots are pointed at the
+    /// newest TLAS generations before the lists that may read them.
+    ///
+    /// # Safety
+    /// Closed lists, as `ExecuteCommandLists` takes them.
+    unsafe fn execute_lists(&self, group: &[Option<ID3D12CommandList>], dxr: Option<&DxrSend>) {
+        let Some(d) = dxr else {
+            // SAFETY: the caller's.
+            unsafe { self.queue.ExecuteCommandLists(group) };
+            return;
+        };
+        let refresh = || {
+            let since = std::time::Instant::now();
+            crate::descriptor::refresh_native_slots(d.side);
+            crate::dxr::send_took(crate::dxr::SEND_REFRESH, since);
+        };
+        refresh();
+        let mut first = 0;
+        for (i, cmd) in group.iter().enumerate() {
+            let Some(batch) = cmd.as_ref().and_then(|c| d.batches.get(&(c.as_raw() as usize))) else {
+                continue;
+            };
+            // SAFETY: the caller's.
+            unsafe { self.queue.ExecuteCommandLists(&group[first..=i]) };
+            d.side.execute(batch.clone());
+            first = i + 1;
+            if first < group.len() {
+                refresh();
+            }
+        }
+        if first < group.len() {
+            // SAFETY: the caller's.
+            unsafe { self.queue.ExecuteCommandLists(&group[first..]) };
+        }
+    }
+
     /// The driver's version, as the system counts it (0: not known).
     pub(crate) fn driver(&self) -> i64 {
         let adapter = self.adapter.as_ref();
@@ -2092,7 +2175,8 @@ pub(crate) fn dred_on() -> bool {
 pub(crate) fn dred_light() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        cfg!(feature = "diagnostics") && std::env::var_os("VICTORY_D3D12_DRED").is_some_and(|v| v == "light")
+        (cfg!(feature = "diagnostics") || crate::dxr::requested())
+            && std::env::var_os("VICTORY_D3D12_DRED").is_some_and(|v| v == "light" || (!cfg!(feature = "diagnostics") && v == "1"))
     })
 }
 
@@ -2107,7 +2191,10 @@ pub(crate) fn dred_any() -> bool {
 pub(crate) fn dred_faults() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        cfg!(feature = "diagnostics") && std::env::var_os("VICTORY_D3D12_DRED").is_some_and(|v| v == "faults")
+        match std::env::var_os("VICTORY_D3D12_DRED") {
+            None => crate::dxr::requested(),
+            Some(v) => (cfg!(feature = "diagnostics") || crate::dxr::requested()) && v == "faults",
+        }
     })
 }
 
@@ -3012,6 +3099,9 @@ struct Deferred {
     /// indirect arguments; 0 if none. It stays readable until the next
     /// clamp into it ([`HostList::indirect_state`]).
     indirect_readable: usize,
+    /// Opt-in native RT: the title builder's batch this list part ends with
+    /// ([`crate::list::queue_dxr`]), sent to the sidecar right after the part.
+    dxr: Option<std::sync::Arc<[crate::dxr::Work]>>,
 }
 
 impl Deferred {
@@ -3483,7 +3573,12 @@ fn split_send() -> bool {
     // The copy queue is asked for last: only a run with the switch on makes
     // it here, before the first submission is published, and the answer
     // stays (the thread that lands flights takes the same one).
-    crate::asked_for!("VICTORY_SUBMIT_SPLIT")
+    // Opt-in native RT: the sender sends a published submission's lists
+    // without the DXR sidecar's batches between its parts
+    // (`Host::execute_lists`), so with `VICTORY_NATIVE_RT=1` one thread
+    // prepares and sends, as before the split.
+    !crate::dxr::requested()
+        && crate::asked_for!("VICTORY_SUBMIT_SPLIT")
         && relay_exact()
         && relay_copy()
         && send::own()
@@ -4085,6 +4180,10 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
         return false;
     }
     let ahead: Vec<&HostList> = ahead.collect();
+    // (opt-in native RT: a part that ends with a builder batch is prepared on its own)
+    if crate::dxr::requested() && (ahead.iter().any(|l| l.has_dxr()) || next.iter().any(|l| l.has_dxr())) {
+        return false;
+    }
     let mut written: Vec<(usize, usize)> = declared_writes(&ahead).into_iter().flat_map(|(_, ranges)| ranges).collect();
     for list in &ahead {
         let deferred = list.deferred();
@@ -7240,6 +7339,9 @@ impl Host {
         // lists that may read them run.
         crate::descriptor::make_waiting();
         split.part(15);
+        // Opt-in native RT: the builder batches the parts end with (`None`
+        // without the sidecar: every group is sent as before).
+        let dxr = self.dxr_send(runs);
         let prepared = std::time::Instant::now();
         stage.next("submit: sending");
         // When it runs on the card, for the timeline.
@@ -7275,7 +7377,7 @@ impl Host {
             let signalled = unsafe {
                 let mut from = 0;
                 for to in cuts.into_iter().chain([lists.len()]) {
-                    self.queue.ExecuteCommandLists(&lists[from..to]);
+                    self.execute_lists(&lists[from..to], dxr.as_ref());
                     from = to;
                 }
                 self.queue.Signal(&self.fence, *submitted)
@@ -7339,11 +7441,11 @@ impl Host {
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
                 if cuts.is_empty() || group.len() != lists.len() {
-                    self.queue.ExecuteCommandLists(group);
+                    self.execute_lists(group, dxr.as_ref());
                 } else {
                     let mut from = 0;
                     for to in cuts.iter().copied().chain([group.len()]) {
-                        self.queue.ExecuteCommandLists(&group[from..to]);
+                        self.execute_lists(&group[from..to], dxr.as_ref());
                         from = to;
                     }
                 }
@@ -8558,7 +8660,8 @@ impl HostList {
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
                 && deferred.backs.is_empty()
-                && deferred.texture_backs.is_empty())
+                && deferred.texture_backs.is_empty()
+                && deferred.dxr.is_none())
             {
                 return false;
             }
@@ -8601,6 +8704,18 @@ impl HostList {
 
     fn deferred(&self) -> std::sync::MutexGuard<'_, Deferred> {
         self.deferred.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Opt-in native RT: whether this list part ends with a builder batch.
+    pub(crate) fn has_dxr(&self) -> bool {
+        self.deferred().dxr.is_some()
+    }
+
+    /// Opt-in native RT: this list part ends with `batch`, its inputs bound
+    /// to (and refreshed in) the host copies as of now.
+    pub(crate) fn set_dxr(&self, batch: crate::dxr::Captured) {
+        let work = crate::dxr::prepare(batch, self);
+        self.deferred().dxr = Some(work);
     }
 
     /// Copies `len` bytes from `src` to `dst` when the list is submitted.
@@ -10120,24 +10235,10 @@ impl Batch {
         let _flush = crate::timeline::span("refreshes of copies");
         let started = std::time::Instant::now();
         let before = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed));
-        // Those known to copy nothing are said so here, unless they are very
-        // many: then beside the others.
-        const FEW: usize = 256;
         let mut spans = spans;
-        let many = spans.len() > FEW;
-        if !many {
-            let all = spans.len();
-            {
-                let j = crate::watch::read_journal();
-                spans.retain(|(shadow, from, to)| !shadow.nothing_new_in(&j, *from, *to - *from));
-            }
-            FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
-        }
-        let ahead = !crate::watch::kept() && spans.len() > 1;
-        if ahead {
-            let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
-            crate::watch::ask_ahead(&ranges);
-        }
+        let ahead = Self::ask_for_refreshes(&spans);
+        let skipped = Self::filter_unchanged_refreshes(&mut spans);
+        FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
         crate::shadow::wide_chunks(
             due.len(),
@@ -10145,30 +10246,7 @@ impl Batch {
             spans.len(),
             32,
             move |start, end| {
-                let mut need = [0usize; 32];
-                let mut need_len = 0usize;
-                let mut skipped = 0u64;
-                if many {
-                    let j = crate::watch::read_journal();
-                    for (offset, (shadow, from, to)) in spans[start..end].iter().enumerate() {
-                        if shadow.nothing_new_in(&j, *from, *to - *from) {
-                            skipped += 1;
-                        } else {
-                            need[need_len] = start + offset;
-                            need_len += 1;
-                        }
-                    }
-                } else {
-                    for idx in start..end {
-                        need[need_len] = idx;
-                        need_len += 1;
-                    }
-                }
-                if skipped > 0 {
-                    FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
-                }
-                for &idx in &need[..need_len] {
-                    let (shadow, from, to) = &spans[idx];
+                for (shadow, from, to) in &spans[start..end] {
                     Self::update(shadow, *from, *to);
                 }
             },
@@ -10224,12 +10302,7 @@ impl Batch {
         }
         let started = std::time::Instant::now();
         let before = PREPARING[0].load(Ordering::Relaxed);
-        // As in the ordinary refresh batches, a single journal read filters
-        // the ranges that have no changes before we dispatch the updates.
-        if !due.is_empty() {
-            let journal = crate::watch::read_journal();
-            due.retain(|(shadow, from, to)| !shadow.nothing_new_in(&journal, *from, *to - *from));
-        }
+        Self::filter_unchanged_refreshes(&mut due);
         crate::shadow::wide_each(due.len(), move |i| {
             let (shadow, from, to) = &due[i];
             Self::update(shadow, *from, *to);
@@ -10338,37 +10411,39 @@ impl Batch {
         FLUSHES[1].fetch_add(all as u64, Ordering::Relaxed);
     }
 
+    /// When the submission hasn't already asked the write watch, group
+    /// nearby ranges so the individual updates can share its results.
+    fn ask_for_refreshes(spans: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)]) -> bool {
+        if crate::watch::kept() || spans.len() <= 1 {
+            return false;
+        }
+        let ranges: Vec<_> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
+        crate::watch::ask_ahead(&ranges);
+        true
+    }
+
+    /// Use the submission's journal and guard coverage to discard work
+    /// before waking any workers. Uncovered, changed or pending ranges
+    /// still go through the full update.
+    fn filter_unchanged_refreshes(spans: &mut Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>) -> u64 {
+        if spans.is_empty() {
+            return 0;
+        }
+        let all = spans.len();
+        let journal = crate::watch::read_journal();
+        spans.retain(|(shadow, from, to)| !shadow.nothing_new_in(&journal, *from, *to - *from));
+        (all - spans.len()) as u64
+    }
+
     fn flush_all(&mut self) {
-        // Most of a flush's copies are as they were: they are told so here,
-        // from what the submission's asking found, before anything is asked
-        // and any thread woken. (Thousands of them, the heap's buffer views
-        // once a frame: on the threads, below.)
-        const FEW: usize = 256;
         let light = crate::watch::light();
-        if light && self.refreshes.len() <= FEW {
-            let started = std::time::Instant::now();
-            let all = self.refreshes.len();
-            {
-                let j = crate::watch::read_journal();
-                self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new_in(&j, *from, *to - *from));
-            }
-            PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
-            FLUSHES[2].fetch_add((all - self.refreshes.len()) as u64, Ordering::Relaxed);
+        let started = std::time::Instant::now();
+        let ahead = Self::ask_for_refreshes(&self.refreshes);
+        if light {
+            let skipped = Self::filter_unchanged_refreshes(&mut self.refreshes);
+            FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
         }
-        // One write-watch asking for the copies that lie close together,
-        // not one per copy.
-        let ahead = !crate::watch::kept() && self.refreshes.len() > 1;
-        if ahead {
-            let started = std::time::Instant::now();
-            let ranges: Vec<(usize, usize)> = self
-                .refreshes
-                .iter()
-                .filter(|r| r.0.asked_ahead())
-                .map(|r| (r.1, r.2))
-                .collect();
-            crate::watch::ask_ahead(&ranges);
-            PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
-        }
+        PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         if wide_refresh() && self.refreshes.len() >= 4 {
             // Each copy on its own, several at a time: a copy's refresh
             // writes that copy and reads title memory, nothing of another's.
@@ -10378,37 +10453,13 @@ impl Batch {
             FLUSHES[3].fetch_add(self.refreshes.len() as u64, Ordering::Relaxed);
             if light {
                 let refreshes = std::mem::take(&mut self.refreshes);
-                let many = refreshes.len() > FEW;
                 crate::shadow::wide_chunks(
                     0,
                     |_| {},
                     refreshes.len(),
                     32,
                     move |start, end| {
-                        let mut need = [0usize; 32];
-                        let mut need_len = 0usize;
-                        let mut skipped = 0u64;
-                        if many {
-                            let j = crate::watch::read_journal();
-                            for (offset, (shadow, from, to)) in refreshes[start..end].iter().enumerate() {
-                                if shadow.nothing_new_in(&j, *from, *to - *from) {
-                                    skipped += 1;
-                                } else {
-                                    need[need_len] = start + offset;
-                                    need_len += 1;
-                                }
-                            }
-                        } else {
-                            for idx in start..end {
-                                need[need_len] = idx;
-                                need_len += 1;
-                            }
-                        }
-                        if skipped > 0 {
-                            FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
-                        }
-                        for &idx in &need[..need_len] {
-                            let (shadow, from, to) = &refreshes[idx];
+                        for (shadow, from, to) in &refreshes[start..end] {
                             Self::update(shadow, *from, *to);
                         }
                     },
@@ -11244,13 +11295,14 @@ impl Meter {
                     crate::descriptor::host::STALE[4].load(Ordering::Relaxed)
                 );
                 // What the queue's room test (`crate::resource::room`) weighs.
-                if let Some([budget, used, blocks, buffers, targets, line]) =
+                if let Some([budget, used, blocks, buffers, targets, rt, line]) =
                     crate::resource::room_terms(host().and_then(|h| h.video_memory()))
                 {
-                    let weighed = used.saturating_sub(blocks) + buffers + targets;
+                    let weighed = used.saturating_sub(blocks) + buffers + targets + rt;
                     tracing::info!(
                         "the texture queue's room: {used} MB in use - {blocks} MB free in texture blocks + {buffers} MB kept for \
-                         card copies of title buffers + {targets} MB kept for render targets = {weighed} MB against a line of \
+                         card copies of title buffers + {targets} MB kept for render targets + {rt} MB kept for native RT \
+                         = {weighed} MB against a line of \
                          {line} MB ({:.1} % of a budget of {budget} MB): {}",
                         line as f64 * 100.0 / budget.max(1) as f64,
                         if weighed < line { "room" } else { "no room, new textures wait" }
@@ -13306,6 +13358,31 @@ mod refresh_tests {
             // A longer range was never taken whole.
             assert!(!copy.nothing_new(region, 6 * PAGE));
         }
+    }
+
+    #[test]
+    fn large_refresh_filter_keeps_written_and_invalidated_ranges() {
+        let _one = one_submission();
+        let len = 3 * PAGE;
+        let region = title(len, true);
+        let data = memory(len);
+        let copy = Shadow::unbacked(region as u64, data, len as u64, false);
+        // SAFETY: the test owns all three pages.
+        unsafe { std::ptr::write_bytes(region as *mut u8, 1, len) };
+        copy.update(region, len);
+
+        let written = region + PAGE;
+        let remapped = region + 2 * PAGE;
+        // SAFETY: the second page is the test's mapped view.
+        unsafe { (written as *mut u8).write_volatile(2) };
+        // Invalidate the last page just as the runtime does for a remap.
+        crate::title_memory_remapped(remapped, PAGE);
+
+        let mut spans = vec![(copy.clone(), region, region + PAGE); 512];
+        spans.push((copy.clone(), written, written + PAGE));
+        spans.push((copy, remapped, remapped + PAGE));
+        assert_eq!(Batch::filter_unchanged_refreshes(&mut spans), 512);
+        assert_eq!(spans.iter().map(|span| span.1).collect::<Vec<_>>(), [written, remapped]);
     }
 
     /// Of a copy in the card's memory only the dwords title memory changed go

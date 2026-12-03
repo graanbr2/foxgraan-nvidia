@@ -35,6 +35,10 @@ pub mod device;
 mod draw;
 #[cfg(any(windows, test))]
 mod dlss_budget;
+/// Opt-in native RT (`VICTORY_NATIVE_RT=1`): the DXR 1.1 sidecar
+/// (aleksesipenko/VIctory-RTX, GPL-3.0).
+#[cfg(windows)]
+pub mod dxr;
 pub mod dxgi;
 #[cfg(windows)]
 mod external;

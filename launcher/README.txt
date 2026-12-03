@@ -72,6 +72,7 @@ Resolution       1080p class = Series S profile (lightest, no DLSS);
 DLSS             Off / DLAA / Quality / Balanced / Performance. NVIDIA only,
                  needs the Streamline folder.
 Frame Generation RTX 40 or later, with DLSS. Experimental.
+Ray tracing      Off or Hardware DXR 1.1 (experimental). Restart to change.
 Display          Fullscreen (borderless) / borderless window / window.
 VRAM limit       The most video memory the layer plans with. Auto = what
                  Windows reports for your card.
@@ -94,9 +95,17 @@ other memory counters and should be compared separately.
 DLSS Super Resolution now keeps a reserve against the actual local usage.
 If repeated out-of-VRAM errors occur, the reserve grows in bounded steps
 while eligible cold texture allocations retire. Successful evaluations
-restore that reserve gradually. The game log records both reserve changes
-and the first successful evaluation after a failure streak. For comparison,
+restore that reserve gradually. Recovery retires eligible local copies.
+Shared copies made to keep textures visible are promoted only when actual
+local usage leaves room for them and for DLSS. The log records the reserve,
+reusable local pool space, texture bytes scheduled for retirement, and the
+first successful evaluation after a failure streak. For comparison,
 VICTORY_DLSS_SHED=0 restores the previous SR budgeting behavior.
+
+Compare with the fb21d05 build using the same scene and settings. In the
+submission log, compare the refresh time, refreshes known to copy nothing,
+and refreshes sent to several threads. The new build filters unchanged ranges
+before dispatch, including in the largest batches.
 
 At 1440p on detected 12 GiB RTX 50 cards, new texture allocations are packed
 into fuller blocks. VICTORY_POOL_PACK=0 restores first-fit allocation. On
@@ -120,7 +129,18 @@ SandBar's narrower mesh-stream view bounds and the partial texture mip clamp
 are optional switches. This build keeps the previous texture queue defaults
 after reports of corruption in Foxhound v0.8.3. For the main test leave
 Further switches blank unless your installation needs an existing setting.
-Native ray tracing remains experimental upstream and stays off here.
+Hardware ray tracing is off by default. The Ray tracing setting enables
+DXR 1.1 on compatible cards and pauses Frame Generation for that run.
+It uses a separate shader-cache key and can use substantially more VRAM.
+Switch it off and restart to return to the usual lighting path. Native DXR
+was adapted from VIctory-RTX; delayed geometry transforms and crash tracing
+follow Darner #294 and #293.
+
+Textures whose views are still being updated can use a neutral fallback for
+supported compressed formats. The draw also keeps depth readable when it
+tests and samples the same target (Mandy #2965).
+DXGI non-local pressure and Windows RAM/commit reserves constrain new
+speculative allocations. Existing pool storage can still be reused.
 
 Optional visual comparison on the same build: add VICTORY_AMBIENT_CLEAN=1
 in Further switches and restart. This tries to suppress stale lighting tiles
@@ -140,6 +160,10 @@ Optional comparisons in Further switches, one per run:
 
 - VICTORY_REFRESH_INDEX=0: visit each previously written page for a covered
   range, with the original checks. This is for comparing the same build.
+- VICTORY_TEXTURE_COMPACT=1: experimentally drain lightly used VRAM blocks
+  under over-budget pressure. Re-uploads can increase frame times.
+- VICTORY_SHARED_PRESSURE=0: ignore the DXGI non-local pressure thresholds.
+- VICTORY_WATCH_RESERVATIONS=0: use the earlier grouped write-watch fallback.
 - VICTORY_SHARED_TEXTURE_PRESSURE=0: use the earlier admission and pressure
   budgets for comparison.
 - VICTORY_FG_HEADROOM_MB=1280: reserve room for DLSS by admitting fewer
