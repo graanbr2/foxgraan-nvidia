@@ -174,8 +174,11 @@ Optional comparisons in Further switches, one per run:
 - VICTORY_FG_HEADROOM_MB=1280: reserve room for DLSS by admitting fewer
   textures near the Windows GPU budget. Compare FG interruptions and texture
   arrival.
-- VICTORY_PIPELINE_WAIT_MS=100: compare short pipeline waits in gameplay.
-  Check for missing geometry or effects. Screen passes keep their own budget.
+- With native DXR, ordinary pipelines share a 16 ms wait budget per frame
+  and may block once each. Pending draws resume when the workers finish.
+  A first visit to a scene may temporarily omit geometry or effects.
+  Screen passes keep their own budget. VICTORY_PIPELINE_WAIT_MS=500 restores
+  the old repeating per-frame waits for comparison.
 - VICTORY_AMBIENT_ALPHA_CLAMP=1: compare bright reflections on transparent
   surfaces in the same scene.
 

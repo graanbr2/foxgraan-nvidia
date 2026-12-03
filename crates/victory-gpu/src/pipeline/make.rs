@@ -12,9 +12,10 @@
 //! bake) are there at once as before; past the budget a draw or dispatch
 //! whose pipeline is not ready is dropped, as an untranslated one is.
 //!
-//! The default budget is half a second per title frame. A pass the title
-//! runs only once and whose pipeline takes longer is lost. Passes over the
-//! screen (no vertex input, no depth) have workers and a longer budget of
+//! The default shared budget is 16 ms per frame with native DXR, with one
+//! wait per ordinary pipeline. Other modes default to half a second per
+//! frame. A one-shot pass can be dropped if its pipeline takes longer.
+//! Passes over the screen (no vertex input, no depth) have workers and a longer budget of
 //! their own ([`screen_budget`]): the title fills its lighting tables with
 //! such draws once, at the world's first frame, and behind a world's worth of
 //! pipelines they were dropped; that run had no lamps and no diffuse light to
@@ -38,6 +39,8 @@ pub(crate) struct Pending {
     was_slow: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
     completion: Completion,
+    /// An ordinary native DXR pipeline only gets one blocking wait.
+    wait_claimed: AtomicBool,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
     key: String,
@@ -154,6 +157,7 @@ impl Pending {
             was_slow: AtomicBool::new(false),
             made: OnceLock::new(),
             completion: Completion::default(),
+            wait_claimed: AtomicBool::new(false),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
             last_diagnostic_mark: AtomicU64::new(0),
@@ -245,20 +249,49 @@ impl Completion {
     }
 }
 
-/// Waiting allowed per title frame, over all threads.
-fn wait_budget() -> Duration {
-    static BUDGET: OnceLock<Duration> = OnceLock::new();
-    *BUDGET.get_or_init(|| {
-        let millis = std::env::var("VICTORY_PIPELINE_WAIT_MS")
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WaitPolicy {
+    per_frame: Duration,
+    once_per_pipeline: bool,
+}
+
+impl WaitPolicy {
+    fn claim(self, requested: &AtomicBool, spent: Duration) -> Duration {
+        let left = self.per_frame.saturating_sub(spent);
+        if left.is_zero() || (self.once_per_pipeline && requested.swap(true, Ordering::Relaxed)) {
+            Duration::ZERO
+        } else {
+            left
+        }
+    }
+}
+
+fn ordinary_wait_policy(dxr: bool, override_ms: Option<u64>) -> WaitPolicy {
+    WaitPolicy {
+        per_frame: Duration::from_millis(override_ms.unwrap_or(if dxr { 16 } else { 500 })),
+        once_per_pipeline: dxr && override_ms.is_none(),
+    }
+}
+
+/// Waiting allowed per title frame. An explicit override retains the previous
+/// per-frame wait behavior, useful for comparing one-shot passes.
+fn wait_policy() -> WaitPolicy {
+    static POLICY: OnceLock<WaitPolicy> = OnceLock::new();
+    *POLICY.get_or_init(|| {
+        let override_ms = std::env::var("VICTORY_PIPELINE_WAIT_MS")
             .ok()
-            .and_then(|value| value.trim().parse::<u64>().ok())
-            .unwrap_or(500);
-        tracing::info!(millis, "host pipeline wait budget per frame");
-        Duration::from_millis(millis)
+            .and_then(|value| value.trim().parse().ok());
+        let policy = ordinary_wait_policy(crate::dxr::requested(), override_ms);
+        tracing::info!(
+            millis = policy.per_frame.as_millis() as u64,
+            once_per_pipeline = policy.once_per_pipeline,
+            "host pipeline wait budget per frame"
+        );
+        policy
     })
 }
 
-/// As [`wait_budget`], for passes over the screen (`VICTORY_SCREEN_WAIT_MS`,
+/// As [`wait_policy`], for passes over the screen (`VICTORY_SCREEN_WAIT_MS`,
 /// 10 s; 0: like the others). Below the title's 30 s watchdog.
 fn screen_budget() -> Duration {
     static BUDGET: OnceLock<Duration> = OnceLock::new();
@@ -391,33 +424,58 @@ fn shared_budget() -> bool {
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     let screen = p.screen && screens_first();
-    let budget = if screen { screen_budget() } else { wait_budget() };
-    if budget.is_zero() {
+    let policy = if screen {
+        WaitPolicy {
+            per_frame: screen_budget(),
+            once_per_pipeline: false,
+        }
+    } else {
+        wait_policy()
+    };
+    if policy.per_frame.is_zero() || (policy.once_per_pipeline && p.wait_claimed.load(Ordering::Relaxed)) {
         return;
     }
     // The frame the budget belongs to, and what was waited of it (or is
     // taken by a thread waiting now); of the passes over the screen too.
     static SPENT: [Mutex<(u64, Duration)>; 2] = [const { Mutex::new((u64::MAX, Duration::ZERO)) }; 2];
     let spent_of = &SPENT[usize::from(screen)];
-    let shared = shared_budget();
+    let shared = policy.once_per_pipeline || shared_budget();
     let left = {
         let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
         if spent.0 != frame {
+            // A recording thread may still be on the previous frame.
+            // It must not reset the budget already claimed for a newer one.
+            if spent.0 != u64::MAX && frame < spent.0 {
+                return;
+            }
             *spent = (frame, Duration::ZERO);
         }
-        let left = budget.saturating_sub(spent.1);
+        let left = policy.claim(&p.wait_claimed, spent.1);
+        if left.is_zero() {
+            return;
+        }
         if shared {
             spent.1 += left;
         }
         left
     };
-    if left.is_zero() {
-        return;
-    }
     let started = Instant::now();
     p.completion.wait(started, left, || p.made.get().is_some());
     let elapsed = started.elapsed();
     let waited = elapsed.min(left);
+    if policy.once_per_pipeline && p.made.get().is_none() {
+        static DEFERRED: AtomicU64 = AtomicU64::new(0);
+        let count = DEFERRED.fetch_add(1, Ordering::Relaxed) + 1;
+        if count.is_power_of_two() {
+            tracing::info!(
+                frame,
+                pipeline = %p.key,
+                budget_ms = policy.per_frame.as_millis() as u64,
+                count,
+                "native DXR pipeline still compiling after its only blocking wait"
+            );
+        }
+    }
     if elapsed >= Duration::from_millis(50) {
         tracing::info!(
             frame,
@@ -670,6 +728,31 @@ fn drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dxr_pipeline_cannot_take_a_second_wait_in_a_fresh_frame() {
+        let pipeline = AtomicBool::new(false);
+        let policy = ordinary_wait_policy(true, None);
+        let limit = Duration::from_millis(16);
+        assert_eq!(policy.claim(&pipeline, limit), Duration::ZERO);
+        assert_eq!(policy.claim(&pipeline, Duration::ZERO), limit);
+        assert_eq!(policy.claim(&pipeline, Duration::ZERO), Duration::ZERO);
+        assert_eq!(
+            policy.claim(&AtomicBool::new(false), Duration::from_millis(15)),
+            Duration::from_millis(1)
+        );
+    }
+
+    #[test]
+    fn explicit_wait_override_and_raster_keep_per_frame_waits() {
+        let pipeline = AtomicBool::new(false);
+        for policy in [ordinary_wait_policy(false, None), ordinary_wait_policy(true, Some(500))] {
+            for _ in 0..2 {
+                assert_eq!(policy.claim(&pipeline, Duration::ZERO), Duration::from_millis(500));
+            }
+        }
+        assert_eq!(ordinary_wait_policy(true, Some(0)).claim(&pipeline, Duration::ZERO), Duration::ZERO);
+    }
 
     #[test]
     fn completing_another_pipeline_does_not_notify_this_waiter() {

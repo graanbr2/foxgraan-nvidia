@@ -1458,7 +1458,7 @@ impl Engine {
         let native = w.input.as_ref().map_err(|e| *e)?;
         let top = matches!(native, Native::Tlas(..));
         let raw = b.desc.inputs.flags as i32;
-        let auto_refit = refit_dynamic_blas() && !top && b.rehydrate.is_none();
+        let try_auto_refit = refit_dynamic_blas() && !top && b.rehydrate.is_none();
         let period = refit_period();
         // The low six bits are the console's standard DXR flags. Do not pass
         // platform-only optimization bits through to NVIDIA's driver.
@@ -1484,17 +1484,20 @@ impl Engine {
         if flags.0 & 12 == 12 {
             return Err("conflicting AS build preferences");
         }
+        let shape = match native {
+            Native::Blas(g, _) if try_auto_refit || flags.0 & ALLOW != 0 || raw & UPDATE != 0 => {
+                geometry::update_shape(g)
+            }
+            _ => None,
+        };
+        // Asking the driver for update support can make a full build more
+        // expensive. Only add it for shapes our auto-refit path can update.
+        let auto_refit = try_auto_refit && shape.is_some();
         if top {
             flags.0 &= !ALLOW;
         } else if auto_refit {
             flags.0 |= ALLOW;
         }
-        let shape = match native {
-            Native::Blas(g, _) if flags.0 & ALLOW != 0 || raw & UPDATE != 0 => {
-                geometry::update_shape(g)
-            }
-            _ => None,
-        };
         let explicit_update = raw & UPDATE != 0;
         let candidate_va = if explicit_update {
             b.desc.source_va
