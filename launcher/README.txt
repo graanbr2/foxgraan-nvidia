@@ -48,6 +48,8 @@ Start
    - Every time: the launcher prewarms pipelines used in earlier runs. Allow the
      first warm-up after a new folder, build or driver to finish. The existing
      shader translations and catalogue are reused when compatible.
+     If a warm-up worker exits before it starts a pipeline, it retries. A
+     pipeline is marked bad only if a worker exits while compiling it.
    - Prepare cache runs those steps and returns to the launcher. It translates
      shaders from the game folder and warms any pipelines already recorded.
    - The first time you reach a scene, its pipelines are compiled while you

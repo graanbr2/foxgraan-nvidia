@@ -17,6 +17,8 @@ use victory_hle::known_pipelines as known;
 const AT_ONCE: usize = 40;
 /// A pipeline that takes longer is taken for one the compiler hangs on.
 const LONGEST: Duration = Duration::from_secs(180);
+/// Retry an empty worker start before leaving the remaining work for next time.
+const MAX_FAILED_STARTS: u32 = 5;
 
 /// As the runs count one that takes long.
 const SLOW_MS: f64 = 1000.0;
@@ -50,7 +52,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let fingerprint = driver_cache_fingerprint(&exe, std::fs::File::open(&exe)?, &known::fingerprint())?;
     let done_file = dir.join(format!("warm-done-{fingerprint}.txt"));
     let bad_file = dir.join(format!("warm-bad-{fingerprint}.txt"));
-    let keys = known::keys(&dir);
+    let keys = known::keys(&dir).with_context(|| format!("reading the pipeline journal in {}", dir.display()))?;
     let listed = std::fs::read_to_string(&done_file).unwrap_or_default();
     let done: HashSet<&str> = listed.lines().collect();
     let bad = std::fs::read_to_string(&bad_file).unwrap_or_default();
@@ -77,6 +79,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     );
     let chunks: Vec<&[usize]> = all.chunks(AT_ONCE).collect();
     let next = AtomicUsize::new(0);
+    let incomplete = AtomicBool::new(false);
     let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
     let done_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&done_file)?);
     // (Read back by the runs: these are made beside the others, not before.)
@@ -85,10 +88,11 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     std::thread::scope(|s| {
         for _ in 0..jobs.min(chunks.len()) {
             s.spawn(|| {
-                while let Some(&chunk) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) {
+                'chunks: while let Some(&chunk) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let mut rest = chunk;
+                    let mut failed_starts = 0;
                     while !rest.is_empty() {
-                        let (made, ended) = child(rest, |n, ms, there| {
+                        let (completed, failure) = child(rest, |n, ms, there| {
                             if ms >= SLOW_MS {
                                 let _ = writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]);
                             }
@@ -102,17 +106,30 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                             drop(state);
                             let _ = writeln!(lock(&done_out), "{}", keys[n]);
                         });
-                        rest = &rest[made.min(rest.len())..];
-                        match (ended, rest.split_first()) {
-                            (Some(why), Some((&n, after))) => {
-                                // The one it was at.
-                                println!("pipeline {n} {}: {why}", keys[n]);
-                                let _ = writeln!(lock(&bad_out), "{} {why}", keys[n]);
-                                lock(&state).2 += 1;
-                                rest = after;
-                            }
-                            _ => break,
+                        rest = &rest[completed..];
+                        let Some((active, why)) = failure else { break };
+                        if rest.is_empty() {
+                            break;
                         }
+                        if let Some(position) = active.and_then(|n| rest.iter().position(|&m| m == n)) {
+                            let n = rest[position];
+                            println!("pipeline {n} {}: {why}", keys[n]);
+                            let _ = writeln!(lock(&bad_out), "{} {why}", keys[n]);
+                            lock(&state).2 += 1;
+                            rest = &rest[position + 1..];
+                            failed_starts = 0;
+                            continue;
+                        }
+                        // A worker can stop before starting a pipeline or between two.
+                        failed_starts = if completed > 0 { 0 } else { failed_starts + 1 };
+                        if failed_starts >= MAX_FAILED_STARTS {
+                            println!("pipeline worker stopped after {MAX_FAILED_STARTS} failed starts: {why}");
+                            incomplete.store(true, Ordering::Relaxed);
+                            break 'chunks;
+                        }
+                        let delay = Duration::from_secs(1 << failed_starts);
+                        println!("pipeline worker ended without an active pipeline: {why}; retrying in {} s", delay.as_secs());
+                        std::thread::sleep(delay);
                     }
                 }
             });
@@ -131,6 +148,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         times.last().copied().unwrap_or(0.0),
         times.iter().sum::<f64>() / 1e3
     );
+    anyhow::ensure!(!incomplete.load(Ordering::Relaxed), "pipeline warm-up incomplete after worker startup failures");
     Ok(())
 }
 
@@ -138,8 +156,39 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Has a process make `these`; how many it made, and how it ended if not well.
-fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Option<String>) {
+#[derive(Default)]
+struct WorkerProgress {
+    completed: usize,
+    active: Option<usize>,
+}
+
+impl WorkerProgress {
+    fn observe(&mut self, requested: &[usize], line: &str) -> Option<(usize, f64, bool)> {
+        let mut words = line.split_whitespace();
+        match words.next()? {
+            "at" => {
+                self.active = words.next().and_then(|n| n.parse().ok());
+                None
+            }
+            "made" => {
+                let n = words.next()?.parse().ok()?;
+                let ms = words.next()?.parse().ok()?;
+                let there = words.next()? == "1";
+                if self.active != Some(n) {
+                    return None;
+                }
+                let position = requested[self.completed..].iter().position(|&m| m == n)?;
+                self.completed += position + 1;
+                self.active = None;
+                Some((n, ms, there))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Returns the completed prefix and any failure with the pipeline that was active.
+fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Option<(Option<usize>, String)>) {
     let list: Vec<String> = these.iter().map(usize::to_string).collect();
     let spawned = std::env::current_exe().and_then(|exe| {
         use std::os::windows::process::CommandExt;
@@ -152,12 +201,19 @@ fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Opt
             .creation_flags(IDLE_PRIORITY_CLASS)
             .spawn()
     });
-    let Ok(mut process) = spawned else { return (these.len(), None) };
-    let Some(out) = process.stdout.take() else { return (these.len(), None) };
+    let mut process = match spawned {
+        Ok(process) => process,
+        Err(error) => return (0, Some((None, format!("could not start: {error}")))),
+    };
+    let Some(out) = process.stdout.take() else {
+        let _ = process.kill();
+        let _ = process.wait();
+        return (0, Some((None, "worker output is unavailable".into())));
+    };
     let process = Mutex::new(process);
     let (heard, over) = (Mutex::new(Instant::now()), AtomicBool::new(false));
     let hung = AtomicBool::new(false);
-    let mut made = 0;
+    let mut progress = WorkerProgress::default();
     std::thread::scope(|s| {
         let watchdog = s.spawn(|| {
             loop {
@@ -174,13 +230,8 @@ fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Opt
         });
         for line in BufReader::new(out).lines().map_while(Result::ok) {
             *lock(&heard) = Instant::now();
-            let mut words = line.split(' ');
-            if words.next() == Some("made")
-                && let (Some(n), Some(ms), Some(there)) = (words.next(), words.next(), words.next())
-                && let (Ok(n), Ok(ms)) = (n.parse(), ms.parse())
-            {
-                made += 1;
-                each(n, ms, there == "1");
+            if let Some((n, ms, there)) = progress.observe(these, &line) {
+                each(n, ms, there);
             }
         }
         over.store(true, Ordering::Release);
@@ -196,7 +247,7 @@ fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Opt
     } else {
         status.map_or_else(|e| e.to_string(), |s| format!("{s}"))
     };
-    (made, Some(why))
+    (progress.completed, Some((progress.active, why)))
 }
 
 /// What such a process does.
@@ -214,7 +265,7 @@ fn make(dir: &Path, these: &str) -> Result<()> {
             // Whoever asked is gone.
             std::process::exit(1);
         }
-    });
+    }).with_context(|| format!("reading the shader and pipeline journals in {}", dir.display()))?;
     // Without what a run's end does (nothing to save, the host's threads).
     let _ = out.flush();
     std::process::exit(0)
@@ -223,6 +274,21 @@ fn make(dir: &Path, these: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_only_attributes_failure_to_an_unfinished_pipeline() {
+        let requested = [18, 4, 27];
+        let mut progress = WorkerProgress::default();
+        assert_eq!(progress.active, None);
+        assert_eq!(progress.observe(&requested, "at 18"), None);
+        assert_eq!(progress.active, Some(18));
+        assert_eq!(progress.observe(&requested, "made 18 12.40 1"), Some((18, 12.4, true)));
+        assert_eq!(progress.completed, 1);
+        assert_eq!(progress.active, None);
+        assert_eq!(progress.observe(&requested, "made 27 4.00 1"), None);
+        assert_eq!(progress.observe(&requested, "at 4"), None);
+        assert_eq!(progress.active, Some(4));
+    }
 
     #[test]
     fn warm_marker_changes_with_executable_path_build_and_host() {

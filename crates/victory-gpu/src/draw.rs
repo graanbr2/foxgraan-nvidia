@@ -566,6 +566,7 @@ pub(crate) struct State {
     /// into the view heap.
     ambient_tables: Vec<(u8, u32)>,
     /// What the host list has: pipeline, root signature, heaps.
+    host_list: (usize, u64),
     host_pipeline: usize,
     /// Graphics, compute.
     host_roots: [usize; 2],
@@ -1446,10 +1447,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.user.clear();
         self.ambient_tables.clear();
-        self.host_pipeline = 0;
-        self.host_roots = [0; 2];
-        self.host_heaps = [0; 2];
-        self.host_heaps_set = false;
+        self.clear_host_bindings((0, 0));
         self.fresh_tables.clear();
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
@@ -1728,10 +1726,7 @@ impl State {
     /// descriptors as they are now, not as they were when the title set
     /// the targets (a descriptor rewritten in between names another view).
     pub(crate) fn replay(&mut self, list: &HostList) {
-        self.host_pipeline = 0;
-        self.host_roots = [0; 2];
-        self.host_heaps = [0; 2];
-        self.host_heaps_set = false;
+        self.clear_host_bindings((std::ptr::from_ref(list) as usize, list.epoch()));
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
@@ -2014,6 +2009,14 @@ impl State {
         Some(p)
     }
 
+    fn clear_host_bindings(&mut self, list: (usize, u64)) {
+        self.host_list = list;
+        self.host_pipeline = 0;
+        self.host_roots = [0; 2];
+        self.host_heaps = [0; 2];
+        self.host_heaps_set = false;
+    }
+
     /// A descriptor a shader reads through a table: its host slot made if
     /// it changed, constant data copied, textures made readable.
     /// What draws and dispatches share: heaps, our root signature, the
@@ -2022,6 +2025,12 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        // A new D3D12 recording starts with no bindings. This also covers
+        // compute dispatches that reach bind without a graphics prepare call.
+        let recording = (std::ptr::from_ref(list) as usize, list.epoch());
+        if self.host_list != recording {
+            self.clear_host_bindings(recording);
+        }
         let l = &list.list;
         // The depth target a draw only tests, for the views of it that the
         // draw's shaders read (`readable`).

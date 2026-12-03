@@ -171,8 +171,12 @@ fn walk_shaders(dir: &Path, mut f: impl FnMut(u8, [u8; 32], u64, u32)) -> u64 {
 
 /// Calls `f` with each pipeline's number and entry; where the last whole one
 /// ends.
-fn walk_pipelines(dir: &Path, mut f: impl FnMut(usize, &[u8])) -> u64 {
+fn walk_pipelines(dir: &Path, f: impl FnMut(usize, &[u8])) -> u64 {
     let bytes = std::fs::read(dir.join(PIPELINES)).unwrap_or_default();
+    walk_pipeline_bytes(&bytes, f)
+}
+
+fn walk_pipeline_bytes(bytes: &[u8], mut f: impl FnMut(usize, &[u8])) -> u64 {
     let (mut at, mut n) = (0, 0);
     while let Some(head) = bytes.get(at..at + 4) {
         let size = u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize;
@@ -191,12 +195,17 @@ pub fn count(dir: &Path) -> usize {
 }
 
 /// The key of each pipeline known in `dir`, as the early list has it.
-pub fn keys(dir: &Path) -> Vec<String> {
+pub fn keys(dir: &Path) -> std::io::Result<Vec<String>> {
+    let bytes = match std::fs::read(dir.join(PIPELINES)) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
     let mut all = Vec::new();
-    walk_pipelines(dir, |_, e| {
+    walk_pipeline_bytes(&bytes, |_, e| {
         all.push(e.get(..16).unwrap_or_default().iter().map(|b| format!("{b:02x}")).collect());
     });
-    all
+    Ok(all)
 }
 
 /// What a driver's cached pipelines depend on besides the title's: the
@@ -221,15 +230,16 @@ pub fn use_translations(dir: PathBuf) {
 /// lets each go again: the driver's cache on disk keeps them. `each` is told
 /// the number before, and what came of it after: milliseconds and whether
 /// there is one.
-pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, bool)>)) {
+pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, bool)>)) -> std::io::Result<()> {
     let mut places = HashMap::new();
     walk_shaders(dir, |stage, hash, at, len| {
         places.insert(hash, (stage, at, len));
     });
-    let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return };
+    let mut file = std::fs::File::open(dir.join(SHADERS))?;
+    let bytes = std::fs::read(dir.join(PIPELINES))?;
     let wanted: HashSet<usize> = which.iter().copied().collect();
     let mut entries = HashMap::new();
-    walk_pipelines(dir, |n, bytes| {
+    walk_pipeline_bytes(&bytes, |n, bytes| {
         if wanted.contains(&n) {
             entries.insert(n, bytes.to_vec());
         }
@@ -242,7 +252,9 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
         Some(bytes)
     };
     for n in which {
-        let Some(entry) = entries.get(n) else { continue };
+        let entry = entries.get(n).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, format!("pipeline {n} disappeared from the journal"))
+        })?;
         each(*n, None);
         let began = std::time::Instant::now();
         let made = parse(entry, &mut read)
@@ -250,6 +262,7 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
             .is_some();
         each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
     }
+    Ok(())
 }
 
 #[allow(clippy::type_complexity)]
@@ -468,7 +481,7 @@ mod tests {
         }
         std::fs::write(dir.join(PIPELINES), &bytes[..bytes.len() - 5]).unwrap();
         assert_eq!(count(&dir), 2);
-        assert_eq!(keys(&dir)[1], "01".repeat(16));
+        assert_eq!(keys(&dir).unwrap()[1], "01".repeat(16));
         assert_eq!(walk_pipelines(&dir, |_, _| ()), 48);
         let mut shader = vec![5u8];
         shader.extend([9; 32]);
