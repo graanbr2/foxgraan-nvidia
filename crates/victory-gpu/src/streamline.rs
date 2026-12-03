@@ -9,7 +9,7 @@
 //!   `VICTORY_DLSS_MODE` (dlaa, quality, balanced, performance,
 //!   ultraperformance) is the render scale the app patches the title's
 //!   renderer to; the DLSS mode follows the sizes the title then passes.
-//!   `VICTORY_DLSS_PRESET` (default, j, k, l, m) picks the model.
+//!   `VICTORY_DLSS_PRESET` (default, auto, j, k, l, m) picks the model.
 //! - `VICTORY_FRAMEGEN=1`: DLSS Frame Generation (2x) on our present. The
 //!   device's direct queue and the swap chain are made through Streamline's
 //!   proxies; every present tags the depth and motion vectors of the last
@@ -107,7 +107,7 @@ impl Asked {
         };
         let preset = match var("VICTORY_DLSS_PRESET") {
             Some(name) => plan::preset(&name)
-                .ok_or_else(|| format!("VICTORY_DLSS_PRESET={name}: not one of default, e, f, j, k, l, m"))?,
+                .ok_or_else(|| format!("VICTORY_DLSS_PRESET={name}: not one of default, auto, e, f, j, k, l, m"))?,
             None => 0,
         };
         Ok(Asked {
@@ -554,7 +554,7 @@ fn load_and_init(asked: &Asked, require_line: bool) -> Result<Available, String>
         dlss,
         framegen,
         mode = asked.mode.name(),
-        preset = asked.preset,
+        preset = plan::resolve_preset(asked.preset, asked.mode.sl_mode()),
         "Streamline loaded (manual hooking, no downloads)"
     );
     let _ = PLAN.set(Plan { asked: asked.clone(), dlss, framegen });
@@ -1164,7 +1164,7 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
             output = ?camera.output,
             mode = plan::sl_mode_name(recorded.mode),
             asked = plan.asked.mode.name(),
-            preset = plan.asked.preset,
+            preset = plan::resolve_preset(plan.asked.preset, recorded.mode),
             optimal = ?recorded.optimal,
             hdr = camera.flags & plan::FFX_HIGH_DYNAMIC_RANGE != 0,
             depth_inverted = camera.depth_inverted(),
@@ -1232,7 +1232,7 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
         if let Some(&(_, _, size)) = calls.optimal.iter().find(|(o, m, _)| *o == output && *m == mode) {
             return size;
         }
-        let options = abi::DlssOptions::new(mode, output, plan.asked.preset);
+        let options = abi::DlssOptions::new(mode, output, plan::resolve_preset(plan.asked.preset, mode));
         let mut settings = abi::DlssOptimalSettings::default();
         // SAFETY: filled options and a structure to fill.
         let code = unsafe { optimal_of(&options, &mut settings) };
@@ -1256,7 +1256,7 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     let mode = by_plugin
         .or_else(|| plan::pick_mode(camera.render, output, |_| None))
         .ok_or_else(|| format!("no DLSS mode takes a {:?} render for a {output:?} output", camera.render))?;
-    let mut options = abi::DlssOptions::new(mode, output, plan.asked.preset);
+    let mut options = abi::DlssOptions::new(mode, output, plan::resolve_preset(plan.asked.preset, mode));
     options.pre_exposure = if pre_exposure > 0.0 { pre_exposure } else { 1.0 };
     options.color_buffers_hdr = abi::boolean(camera.flags & plan::FFX_HIGH_DYNAMIC_RANGE != 0);
     options.use_auto_exposure = abi::boolean(textures[EXPOSURE].is_none());

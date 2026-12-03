@@ -80,10 +80,13 @@ impl Mode {
     }
 }
 
-/// `VICTORY_DLSS_PRESET`: the DLSS model for every mode (`sl::DLSSPreset`).
+const AUTO_PRESET: u32 = u32::MAX;
+
+/// `VICTORY_DLSS_PRESET`: a fixed Streamline model or a model chosen per mode.
 pub fn preset(name: &str) -> Option<u32> {
     Some(match name.trim().to_ascii_lowercase().as_str() {
         "" | "default" => 0,
+        "auto" => AUTO_PRESET,
         "e" => 5,
         "f" => 6,
         "j" => 10,
@@ -92,6 +95,19 @@ pub fn preset(name: &str) -> Option<u32> {
         "m" => 13,
         _ => return None,
     })
+}
+
+/// As in Darner, use M for Performance, L for Ultra Performance and K otherwise.
+/// Resolve the request against the mode Streamline actually takes.
+pub fn resolve_preset(asked: u32, mode: u32) -> u32 {
+    if asked != AUTO_PRESET {
+        return asked;
+    }
+    match mode {
+        abi::DLSS_MAX_PERFORMANCE => 13,
+        abi::DLSS_ULTRA_PERFORMANCE => 12,
+        _ => 11,
+    }
 }
 
 /// The name of a `sl::DLSSMode`.
@@ -371,6 +387,21 @@ pub fn pair(value: Option<&str>) -> [f32; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automatic_preset_follows_the_effective_mode() {
+        let auto = preset(" Auto ").unwrap();
+        for mode in MODES {
+            let expected = match mode {
+                abi::DLSS_MAX_PERFORMANCE => "m",
+                abi::DLSS_ULTRA_PERFORMANCE => "l",
+                _ => "k",
+            };
+            assert_eq!(Some(resolve_preset(auto, mode)), preset(expected));
+            assert_eq!(Some(resolve_preset(0, mode)), preset("default"));
+            assert_eq!(Some(resolve_preset(10, mode)), preset("j"));
+        }
+    }
 
     /// DLSS's optimal render sizes for a 2560x1440 output, as the 310 SDK
     /// reports them (ultra quality has none).

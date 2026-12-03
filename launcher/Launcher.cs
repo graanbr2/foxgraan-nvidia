@@ -465,10 +465,44 @@ namespace Foxhound
 
     static class Settings
     {
+        public const string PicturePreset = "picture_preset";
+        static readonly string[] PresetKeys = { "resolution", "dlss", "raytracing", "framegen" };
+        static readonly string[] PresetDefaults = { "1440", "balanced", "0", "0" };
+        static readonly string[][] Presets = {
+            new string[] { "1080", "performance", "0", "0" },
+            PresetDefaults,
+            new string[] { "1440", "quality", "0", "0" },
+            new string[] { "1440", "balanced", "1", "0" },
+        };
+
+        public static int CurrentPicturePreset(Store store)
+        {
+            for (int preset = 0; preset < Presets.Length; preset++)
+            {
+                int setting = 0;
+                while (setting < PresetKeys.Length &&
+                    store.Get(PresetKeys[setting], PresetDefaults[setting]) == Presets[preset][setting])
+                    setting++;
+                if (setting == PresetKeys.Length) return preset + 1;
+            }
+            return 0;
+        }
+
+        public static void ApplyPicturePreset(Store store, int selection)
+        {
+            if (selection == 0) return;
+            for (int setting = 0; setting < PresetKeys.Length; setting++)
+                store.Set(PresetKeys[setting], Presets[selection - 1][setting]);
+        }
+
         public static Opt[] Options(Card card)
         {
             string cardText = card.Gb > 0 ? string.Format("{0}, {1:0.#} GB", card.Name, card.Gb) : "not found";
             return new Opt[] {
+                new Opt("Picture", PicturePreset, "Graphics preset", false, "custom",
+                    new string[] { "custom", "performance", "balanced", "quality", "dxr" },
+                    new string[] { "Custom (edit individual settings)", "Performance (Series S)", "Balanced (Series X)", "Quality (Series X)", "Hardware DXR (experimental)" },
+                    "Sets resolution, DLSS mode and ray tracing together, with frame generation off. DLSS needs Streamline. Hardware DXR needs Raytracing tier 1.1. Select individual options below to customize."),
                 new Opt("Picture", "resolution", "Resolution", false, "1440",
                     new string[] { "1080", "1440", "1440lite", "4k" },
                     new string[] { "1080p: Series S", "1440p: Series X", "1440p: Series X, 1080p scene without DLSS", "4K: Series X" },
@@ -478,10 +512,10 @@ namespace Foxhound
                     new string[] { "Off (the title's own upscaling)", "DLAA (scene at full size)", "Quality (scene at 67%)", "Balanced (scene at 58%)", "Performance (scene at 50%)" },
                     "NVIDIA RTX cards, both profiles (on Series S it takes the place of the title's own upscaling to 1080p). Needs the folder of NVIDIA's Streamline SDK (set above; NVIDIA's licence does not let it be shipped here). A smaller scene is less work for the card; where the processor is the limit it changes nothing."),
                 new Opt("Picture", "dlss_model", "DLSS model", false, "default",
-                    new string[] { "default", "k", "j", "m", "l" },
-                    new string[] { "Driver / SDK default", "Preset K", "Preset J", "Preset M", "Preset L" },
-                    "Requests a model supported by the installed DLSS runtime. Compare at the same DLSS mode and resolution."),
-                new Opt("Picture", "framegen", "Frame Generation", false, "0",
+                    new string[] { "default", "auto", "k", "j", "m", "l" },
+                    new string[] { "Driver / SDK default", "Automatic by DLSS mode", "Preset K", "Preset J", "Preset M", "Preset L" },
+                    "Automatic requests M for Performance, L for Ultra Performance and K for the other modes. The installed DLSS runtime must support the requested model."),
+                new Opt("Display", "framegen", "Frame Generation", false, "0",
                     card.Rtx50 ? new string[] { "0", "1", "3", "4", "fsr", "lossless" } : new string[] { "0", "1", "fsr", "lossless" },
                     card.Rtx50
                         ? new string[] { "Off", "2x (needs DLSS)", "3x (Multi Frame Generation, untested)", "4x (Multi Frame Generation, untested)", "AMD FSR 3, 2x", "Lossless Scaling (start it yourself)" }
@@ -494,7 +528,7 @@ namespace Foxhound
                     new string[] { "0", "1", "refit" },
                     new string[] { "Off", "Hardware DXR 1.1 (experimental)", "Hardware DXR 1.1 with geometry refits (experimental)" },
                     "Hardware ray tracing for lighting, shadows and reflections. Requires DirectX Raytracing tier 1.1. Geometry refits update compatible acceleration structures between full rebuilds. Takes effect after restart and pauses the launcher's frame generation."),
-                new Opt("Picture", "display", "Display", false, "fullscreen",
+                new Opt("Display", "display", "Display", false, "fullscreen",
                     new string[] { "fullscreen", "borderless", "windowed" },
                     new string[] { "Fullscreen (borderless, fills the monitor)", "Borderless window", "Window with a title bar (shows fps)" },
                     "How the game's window is shown (the game sets it when it starts). Exclusive fullscreen is not available."),
@@ -530,7 +564,15 @@ namespace Foxhound
                     new string[] { "0", "0.75", "1.0", "1.5", "2.0" },
                     new string[] { "Title default", "0.75", "1.0", "1.5 (launcher default)", "2.0" },
                     "Controls the layer's light estimate in the air independently of the estimate on surfaces."),
-                new Opt("Picture", "fps", "Frame rate", false, "title",
+                new Opt("Lighting", "ambient_clean", "Nearby lighting", false, "0",
+                    new string[] { "0", "1" },
+                    new string[] { "Standard", "Reduce stale light patches (experimental)" },
+                    "Uses the layer's depth-aware estimate on nearby surfaces to reduce light patches left by earlier frames. Compare in the same scene with the dark-area estimate enabled."),
+                new Opt("Lighting", "raymiss_keep", "Sky in reflections", false, "auto",
+                    new string[] { "auto", "1" },
+                    new string[] { "Automatic", "Fill opaque misses with sky light" },
+                    "Without hardware ray tracing, compare sky fill in reflections on opaque surfaces. It can add colored grain. Hardware DXR keeps the sky fill automatically."),
+                new Opt("Display", "fps", "Frame rate", false, "title",
                     new string[] { "title", "40", "60" },
                     new string[] { "30 fps (the title's own)", "40 fps (experimental)", "60 fps (up to 60; uneven in busy scenes)" },
                     "The rate the title is told to run at (its own setting is 30; its frame time, its limiter and its simulation step follow, so the game is not faster, only smoother). The layer needs about 26 ms a frame in gameplay on the tested PC, so 40 is near what it reaches and 60 is not reached yet; frames then come as fast as they are made. Frame Generation doubles what is shown. Experimental: with 60 fps and DLSS two runs stopped where the world first loads (\"Failed to allocate upload buffer\", issue #9); at 30 fps one PC did too, with its memory for programs (RAM and page file) nearly used up."),
@@ -685,6 +727,8 @@ namespace Foxhound
             if (s.Get("texture_compact", "0") == "1") env["VICTORY_TEXTURE_COMPACT"] = "1";
             env["VICTORY_AMBIENT"] = s.Get("ambient", "0.8");
             env["VICTORY_AMBIENT_AIR"] = s.Get("ambient_air", "1.5");
+            if (s.Get("ambient_clean", "0") == "1") env["VICTORY_AMBIENT_CLEAN"] = "1";
+            if (!rayTracing && s.Get("raymiss_keep", "auto") == "1") env["VICTORY_RAYMISS_KEEP"] = "1";
             string wait = s.Get("pipeline_wait", "auto");
             if (wait == "0" || wait == "32") env["VICTORY_PIPELINE_WAIT_MS"] = wait;
             env["VICTORY_DISPLAY"] = s.Get("display", "fullscreen");
@@ -1142,6 +1186,11 @@ namespace Foxhound
             foreach (Opt o in options)
             {
                 ComboBox c = boxes[o.Key];
+                if (o.Key == Settings.PicturePreset)
+                {
+                    c.SelectedIndex = Settings.CurrentPicturePreset(store);
+                    continue;
+                }
                 int at = Array.IndexOf(o.Values, store.Get(o.Key, o.Otherwise));
                 c.SelectedIndex = at < 0 ? Array.IndexOf(o.Values, o.Otherwise) : at;
             }
@@ -1151,6 +1200,7 @@ namespace Foxhound
             bool rays = Settings.RayTracing(store);
             boxes["framegen"].Enabled = !rays;
             boxes["reflection_estimate"].Enabled = !rays;
+            boxes["raymiss_keep"].Enabled = !rays;
             boxes["buffer_readback"].Enabled = !rays;
             boxes["build"].Enabled = Settings.DiagThere();
             filling = false;
@@ -1161,7 +1211,7 @@ namespace Foxhound
         {
             int n = 0;
             foreach (Opt o in options)
-                if (!o.Live && atStart[o.Key] != store.Get(o.Key, o.Otherwise)) n++;
+                if (!o.Live && o.Key != Settings.PicturePreset && atStart[o.Key] != store.Get(o.Key, o.Otherwise)) n++;
             return n;
         }
 
@@ -1169,8 +1219,7 @@ namespace Foxhound
         {
             string more = "";
             if (o.Key == "dlss" && !Settings.DlssUsable(store, card) || o.Key == "framegen" && !Settings.DlssUsable(store, card) && store.Get("framegen", "0") != "lossless")
-                more = Settings.SeriesS(store) ? " (Not with the Series S profile.)"
-                    : !card.Nvidia && card.Gb > 0 ? " (No NVIDIA card found.)" : " (Set the Streamline folder in the launcher window first.)";
+                more = !card.Nvidia && card.Gb > 0 ? " (No NVIDIA card found.)" : " (Set the Streamline folder in the launcher window first.)";
             if (o.Key == "framegen" && Settings.RayTracing(store)) more = " (Paused while hardware ray tracing is selected.)";
             Hint.Text = o.Hint + more;
         }
@@ -1181,7 +1230,12 @@ namespace Foxhound
             ComboBox c = (ComboBox)sender;
             Opt o = (Opt)c.Tag;
             if (c.SelectedIndex < 0) return;
-            store.Set(o.Key, o.Values[c.SelectedIndex]);
+            if (o.Key == Settings.PicturePreset)
+            {
+                if (c.SelectedIndex == 0) { Fill(); return; }
+                Settings.ApplyPicturePreset(store, c.SelectedIndex);
+            }
+            else store.Set(o.Key, o.Values[c.SelectedIndex]);
             // Frame generation of AMD's or Lossless Scaling's with DLSS Quality froze the development PC; with Balanced not.
             string fgNow = store.Get("framegen", "0"), dlssNow = store.Get("dlss", "balanced");
             if (o.Key == "framegen" && (fgNow == "fsr" || fgNow == "lossless") && (dlssNow == "quality" || dlssNow == "dlaa")) store.Set("dlss", "balanced");
@@ -1506,8 +1560,11 @@ namespace Foxhound
         static readonly Regex MemoryLine = new Regex(
             @"local_budget_mib=(\d+) local_use_mib=(\d+).*?available_commit_mib=(?:Some\((\d+)\)|None)",
             RegexOptions.CultureInvariant);
+        static readonly Regex DlssLine = new Regex(
+            @"render=\[(\d+), (\d+)\] output=\[(\d+), (\d+)\] mode=""?([^""]+?)""? asked=.*?\bpreset=(\d+)",
+            RegexOptions.CultureInvariant);
 
-        volatile string frame, queue, memory;
+        volatile string frame, queue, memory, dlss;
 
         public bool Observe(string line)
         {
@@ -1533,15 +1590,25 @@ namespace Foxhound
                 memory = "Local VRAM " + m.Groups[2].Value + " / " + m.Groups[1].Value + " MiB" +
                     (m.Groups[3].Success ? "  |  Windows commit headroom " + m.Groups[3].Value + " MiB" : "");
             }
+            else if (line.IndexOf("DLSS: upscaling recorded", StringComparison.Ordinal) >= 0)
+            {
+                Match m = DlssLine.Match(Ansi.Replace(line, ""));
+                if (!m.Success) return false;
+                int model;
+                string preset = int.TryParse(m.Groups[6].Value, out model) && model >= 1 && model <= 26
+                    ? "preset " + (char)('A' + model - 1) : "default preset";
+                dlss = "Last DLSS pass  |  " + m.Groups[5].Value + ", " + preset + "  |  " +
+                    m.Groups[1].Value + " x " + m.Groups[2].Value + " to " +
+                    m.Groups[3].Value + " x " + m.Groups[4].Value;
+            }
             else return false;
             return true;
         }
 
         public string Summary()
         {
-            string lastFrame = frame;
-            if (lastFrame == null) return "Waiting for frame statistics. Enable Full log to see them here.";
-            return lastFrame + Environment.NewLine + (queue ?? "") + Environment.NewLine + (memory ?? "");
+            string[] lines = { frame ?? "Waiting for frame statistics. Enable Full log to see them here.", queue, memory, dlss };
+            return string.Join(Environment.NewLine, Array.FindAll(lines, delegate(string line) { return line != null; }));
         }
     }
 
@@ -1568,9 +1635,9 @@ namespace Foxhound
             note.Location = new Point(30, 58);
             stats = new Label();
             stats.Font = Theme.Small; stats.ForeColor = Theme.Text; stats.BackColor = Theme.Panel;
-            stats.Location = new Point(28, 82); stats.Size = new Size(624, 60);
+            stats.Location = new Point(28, 82); stats.Size = new Size(624, 76);
             stats.Padding = new Padding(8, 5, 8, 5);
-            const int panelY = 152;
+            const int panelY = 168;
             panel = new OptionsPanel(store, card, true, 624);
             panel.Location = new Point(28, panelY);
             panel.Changed += delegate(Opt o) { Count(); if (Changed != null) Changed(o); };

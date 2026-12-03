@@ -53,11 +53,12 @@ Start
    - The first time you reach a scene, its pipelines are compiled while you
      play (short hitches). They are remembered; the next start compiles them
      ahead.
-5. While playing, F1 opens the Picture, Memory, Lighting and System settings.
+5. While playing, F1 opens the Picture, Display, Memory, Lighting and System settings.
    Each one says whether it takes effect "at once" or "after restart".
    With Full logging, F1 also shows the game FPS, frame preparation and
    readback times, pipelines being built, time with no work from the layer
-   in the GPU queue, local VRAM usage and Windows commit headroom.
+   in the GPU queue, local VRAM usage and Windows commit headroom. After a
+   DLSS pass it shows the mode, requested model and actual render/output sizes.
    "Controls", "Restart the game" and "Quit the game" are there too.
 
 Controls
@@ -72,12 +73,16 @@ stick press, arrow keys = d-pad.
 
 Settings
 --------
+Graphics preset  Performance (Series S), Balanced and Quality (Series X),
+                 or Hardware DXR (experimental). These set resolution, DLSS
+                 mode and ray tracing, with frame generation off.
 Resolution       1080p output uses Series S. 1440p and 4K use Series X.
                  The reduced 1440p option renders at 1080p with DLSS off.
 DLSS             Off / DLAA / Quality / Balanced / Performance. Requires an
                  NVIDIA RTX card and the Streamline folder.
-DLSS model       SDK default or preset K, J, M or L. Support depends on the
-                 installed DLSS runtime.
+DLSS model       SDK default, automatic by active mode, or preset K, J, M
+                 or L. Automatic requests M for Performance, L for Ultra
+                 Performance and K otherwise. The runtime must support it.
 Frame Generation RTX 40 or later, with DLSS. Experimental.
 Ray tracing      Off or Hardware DXR 1.1 (experimental). Restart to change.
 Display          Fullscreen (borderless) / borderless window / window.
@@ -88,7 +93,8 @@ Texture pool     Optional reclaim of fragmented VRAM under budget pressure.
 Buffer readback  Compare keeping large write-combined readbacks without DXR.
                  With DXR the layer keeps them in either case.
 Lighting         Adjust the light estimate for dark areas, the fog and
-                 (without DXR) reflections.
+                 (without DXR) reflections. Nearby lighting and Sky in
+                 reflections expose the visual comparisons below.
 Frame rate       The title's own 30 fps / a 60 fps target (experimental).
 Pipeline waits   Use the layer's default or set a lower wait budget for
                  ordinary pipelines. Critical screen passes are unchanged.
@@ -159,16 +165,15 @@ speculative allocations. When both budgets are tight, streaming tries existing
 VRAM blocks before deferring a texture. Decoration bakes also defer publishing
 slots whose required texture failed to allocate.
 
-Optional visual comparison on the same build: add VICTORY_AMBIENT_CLEAN=1
-in Further switches and restart. This tries to suppress stale lighting tiles
-on nearby surfaces. Remove the line to restore the original ambient estimate.
+Optional visual comparison on the same build: choose Lighting > Nearby lighting
+to reduce stale light patches on nearby surfaces (VICTORY_AMBIENT_CLEAN=1).
 
 Optional comparisons in Further switches, one per run:
 
 - VICTORY_AMBIENT_MISS_DEPTH=frame: try the frame depth plane for the
   reflection estimate. Compare bright grain on glass and floors.
-- VICTORY_RAYMISS_KEEP=1: restore sky fill for opaque reflection misses when
-  playing without ray tracing, for comparison with the Darner #309 behavior.
+- VICTORY_RAYMISS_KEEP=1 (Lighting > Sky in reflections): restore sky fill for
+  opaque reflection misses without ray tracing, for comparison with Darner #309.
 - VICTORY_QUEUE_SNAPSHOT=1: scan a snapshot outside the texture queue lock.
   Optional after reports of corruption with the 0.8.3 streaming defaults.
 
