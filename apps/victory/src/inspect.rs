@@ -11,7 +11,11 @@ pub fn run(file: &Path, list_imports: bool, list_exports: bool) -> Result<()> {
 
     println!("file           {}", file.display());
     println!("file size      {} bytes", data.len());
-    println!("blake3         {}", blake3::hash(&data).to_hex());
+    let hash = blake3::hash(&data).to_hex();
+    println!("blake3         {hash}");
+    if let Some(build) = victory_game::identify(&hash) {
+        println!("build          {}", build.label);
+    }
     if let Some(cv) = &info.codeview {
         println!("pdb            {}  (key {})", cv.pdb_path, cv.symbol_key());
     }

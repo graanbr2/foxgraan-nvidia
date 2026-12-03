@@ -14,8 +14,13 @@ pub struct KnownBuild {
     pub blake3: &'static str,
 }
 
-/// Builds we support. Empty until the executable is available.
-pub const KNOWN_BUILDS: &[KnownBuild] = &[];
+/// Series X retail image covered by the display and upscaler preparation.
+pub const RETAIL_1_0_2_1: KnownBuild = KnownBuild {
+    label: "1.0.2.1 retail",
+    blake3: "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93",
+};
+
+pub const KNOWN_BUILDS: &[KnownBuild] = &[RETAIL_1_0_2_1];
 
 /// Looks up a build by the BLAKE3 hash of its executable.
 pub fn identify(blake3_hex: &str) -> Option<&'static KnownBuild> {

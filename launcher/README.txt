@@ -48,12 +48,17 @@ Start
    - Every time: the launcher prewarms pipelines used in earlier runs. Allow the
      first warm-up after a new folder, build or driver to finish. The existing
      shader translations and catalogue are reused when compatible.
+   - Prepare cache runs those steps and returns to the launcher. It translates
+     shaders from the game folder and warms any pipelines already recorded.
    - The first time you reach a scene, its pipelines are compiled while you
      play (short hitches). They are remembered; the next start compiles them
      ahead.
-5. While playing, F1 opens the settings. Each one says whether it takes
-   effect "at once" or "after restart". "Controls", "Restart the game" and
-   "Quit the game" are there too.
+5. While playing, F1 opens the Picture, Memory, Lighting and System settings.
+   Each one says whether it takes effect "at once" or "after restart".
+   With Full logging, F1 also shows the game FPS, frame preparation and
+   readback times, pipelines being built, time with no work from the layer
+   in the GPU queue, local VRAM usage and Windows commit headroom.
+   "Controls", "Restart the game" and "Quit the game" are there too.
 
 Controls
 --------
@@ -67,17 +72,26 @@ stick press, arrow keys = d-pad.
 
 Settings
 --------
-Resolution       1080p class = Series S profile (lightest, no DLSS);
-                 1440p or 4K = Series X profile.
-DLSS             Off / DLAA / Quality / Balanced / Performance. NVIDIA only,
-                 needs the Streamline folder.
+Resolution       1080p output uses Series S. 1440p and 4K use Series X.
+                 The reduced 1440p option renders at 1080p with DLSS off.
+DLSS             Off / DLAA / Quality / Balanced / Performance. Requires an
+                 NVIDIA RTX card and the Streamline folder.
+DLSS model       SDK default or preset K, J, M or L. Support depends on the
+                 installed DLSS runtime.
 Frame Generation RTX 40 or later, with DLSS. Experimental.
 Ray tracing      Off or Hardware DXR 1.1 (experimental). Restart to change.
 Display          Fullscreen (borderless) / borderless window / window.
 VRAM limit       The most video memory the layer plans with. Auto = what
                  Windows reports for your card.
 Texture loading  All detail loaded (12 GB or more) / detail on demand.
+Texture pool     Optional reclaim of fragmented VRAM under budget pressure.
+Buffer readback  Compare keeping large write-combined readbacks without DXR.
+                 With DXR the layer keeps them in either case.
+Lighting         Adjust the light estimate for dark areas, the fog and
+                 (without DXR) reflections.
 Frame rate       The title's own 30 fps / a 60 fps target (experimental).
+Pipeline waits   Use the layer's default or set a lower wait budget for
+                 ordinary pipelines. Critical screen passes are unchanged.
 Process priority Normal / above normal / high.
 Further switches One NAME=value a line; see the repository's README.
 

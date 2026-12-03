@@ -454,12 +454,12 @@ namespace Foxhound
 
     class Opt
     {
-        public string Key, Label, Otherwise, Hint;
+        public string Page, Key, Label, Otherwise, Hint;
         public string[] Values, Names;
         public bool Live;   // takes effect at once, in a running game
-        public Opt(string key, string label, bool live, string otherwise, string[] values, string[] names, string hint)
+        public Opt(string page, string key, string label, bool live, string otherwise, string[] values, string[] names, string hint)
         {
-            Key = key; Label = label; Live = live; Otherwise = otherwise; Values = values; Names = names; Hint = hint;
+            Page = page; Key = key; Label = label; Live = live; Otherwise = otherwise; Values = values; Names = names; Hint = hint;
         }
     }
 
@@ -469,15 +469,19 @@ namespace Foxhound
         {
             string cardText = card.Gb > 0 ? string.Format("{0}, {1:0.#} GB", card.Name, card.Gb) : "not found";
             return new Opt[] {
-                new Opt("resolution", "Resolution", false, "1440",
-                    new string[] { "1080", "1440", "4k" },
-                    new string[] { "1080p class: Series S profile (lightest)", "1440p: Series X profile (tested)", "4K: Series X profile" },
-                    "The console profile the title is told it runs on, and its output size. Series S: the title's own low-resolution scene (1080p output), the lightest on the card's memory; for cards under 12 GB, with DLSS and Frame Generation as on Series X. 1440p on the Series X profile is the tested choice. 4K is the profile's stock output (scene 1440p unless DLSS sets it)."),
-                new Opt("dlss", "DLSS", false, "balanced",
+                new Opt("Picture", "resolution", "Resolution", false, "1440",
+                    new string[] { "1080", "1440", "1440lite", "4k" },
+                    new string[] { "1080p: Series S", "1440p: Series X", "1440p: Series X, 1080p scene without DLSS", "4K: Series X" },
+                    "Series S uses less memory. Series X 1440p can render the scene at 1080p when DLSS is off. With DLSS on, the DLSS mode sets the scene resolution."),
+                new Opt("Picture", "dlss", "DLSS", false, "balanced",
                     new string[] { "off", "dlaa", "quality", "balanced", "performance" },
                     new string[] { "Off (the title's own upscaling)", "DLAA (scene at full size)", "Quality (scene at 67%)", "Balanced (scene at 58%)", "Performance (scene at 50%)" },
                     "NVIDIA RTX cards, both profiles (on Series S it takes the place of the title's own upscaling to 1080p). Needs the folder of NVIDIA's Streamline SDK (set above; NVIDIA's licence does not let it be shipped here). A smaller scene is less work for the card; where the processor is the limit it changes nothing."),
-                new Opt("framegen", "Frame Generation", false, "0",
+                new Opt("Picture", "dlss_model", "DLSS model", false, "default",
+                    new string[] { "default", "k", "j", "m", "l" },
+                    new string[] { "Driver / SDK default", "Preset K", "Preset J", "Preset M", "Preset L" },
+                    "Requests a model supported by the installed DLSS runtime. Compare at the same DLSS mode and resolution."),
+                new Opt("Picture", "framegen", "Frame Generation", false, "0",
                     card.Rtx50 ? new string[] { "0", "1", "3", "4", "fsr", "lossless" } : new string[] { "0", "1", "fsr", "lossless" },
                     card.Rtx50
                         ? new string[] { "Off", "2x (needs DLSS)", "3x (Multi Frame Generation, untested)", "4x (Multi Frame Generation, untested)", "AMD FSR 3, 2x", "Lossless Scaling (start it yourself)" }
@@ -486,47 +490,67 @@ namespace Foxhound
                     "AMD FSR 3: frames between the title's made in the game from its depth and motion vectors, with the picture without the interface (any card; on the Series X profile it needs DLSS upscaling, and choosing it sets DLSS to Balanced). Needs AMD's FidelityFX files (amd_fidelityfx_loader_dx12.dll and amd_fidelityfx_framegeneration_dx12.dll from AMD's FidelityFX SDK, MIT licence) in a fidelityfx folder beside victory.exe. On the development PC: about 27 rendered and 54 shown a second, smoother, but with artefacts where frames differ most at this base rate (rain, hard edges such as binocular and letterbox borders, thin details); with DLSS Quality the whole PC froze after a few minutes of busy play, with Balanced not in 14 minutes. " +
                     "Lossless Scaling: the game is set up for the Lossless Scaling app's frame generation, which you start yourself (LSFG, X2 or Adaptive, then Scale and click the game): borderless full screen, DLSS Frame Generation off, frames shown at the next refresh. It sees the finished picture, so the interface and small bright details can smear, and it shares the card with the game: on the development PC busy scenes fell to 15 rendered and 30 shown a second. This choice sets the game up as in the one session that did not freeze there (a window, DLSS Balanced, 2.5 GB of the card left to the app, our helper threads at normal priority); with DLSS Quality and full screen two sessions froze the whole PC. " +
                     "Experimental: reports of the title stopping at its first loading with DLSS on: with the 60 fps frame rate (RTX 4090, RTX 5070 Ti), and with 30 fps on a PC whose memory for programs (RAM and page file) was nearly used up (RTX 5070, issue #9)."),
-                new Opt("raytracing", "Ray tracing", false, "0",
+                new Opt("Picture", "raytracing", "Ray tracing", false, "0",
                     new string[] { "0", "1", "refit" },
                     new string[] { "Off", "Hardware DXR 1.1 (experimental)", "Hardware DXR 1.1 with geometry refits (experimental)" },
                     "Hardware ray tracing for lighting, shadows and reflections. Requires DirectX Raytracing tier 1.1. Geometry refits update compatible acceleration structures between full rebuilds. Takes effect after restart and pauses the launcher's frame generation."),
-                new Opt("display", "Display", false, "fullscreen",
+                new Opt("Picture", "display", "Display", false, "fullscreen",
                     new string[] { "fullscreen", "borderless", "windowed" },
                     new string[] { "Fullscreen (borderless, fills the monitor)", "Borderless window", "Window with a title bar (shows fps)" },
                     "How the game's window is shown (the game sets it when it starts). Exclusive fullscreen is not available."),
-                new Opt("vram", "VRAM limit", false, "auto",
+                new Opt("Memory", "vram", "VRAM limit", false, "auto",
                     new string[] { "auto", "6", "8", "10", "12", "16", "20", "24" },
                     new string[] { "Auto (what Windows gives; card: " + cardText + ")", "6 GB", "8 GB", "10 GB", "12 GB", "16 GB", "20 GB", "24 GB" },
                     "The most of the card's memory the layer plans with. Auto: the budget Windows reports. A lower limit leaves memory to other programs and keeps a small card from overflowing into the PC's memory (which is slow). The tested setup uses 11.6 GB at 1440p; under 12 GB choose the Series S profile."),
-                new Opt("textures", "Texture loading", false, "auto",
+                new Opt("Memory", "textures", "Texture loading", false, "auto",
                     new string[] { "auto", "sharp", "ondemand" },
                     new string[] { "Auto (all detail)", "All detail loaded (sharp)", "Detail on demand (less VRAM, blurry or missing textures)" },
                     "All detail loaded: every texture level is put on the card. On demand: levels are loaded as they are needed; less memory, but on a full card textures stay blurry or missing (Series S test at 6 GB, 2026-11-28). Auto: all detail on every card."),
-                new Opt("water", "Water", false, "light",
+                new Opt("Memory", "texture_compact", "Texture pool", false, "0",
+                    new string[] { "0", "1" },
+                    new string[] { "Standard", "Recover fragmented VRAM (experimental)" },
+                    "Moves eligible textures out of lightly used blocks when the card is over budget. Re-uploads can cost frame time."),
+                new Opt("Memory", "buffer_readback", "Buffer readback", false, "auto",
+                    new string[] { "auto", "full" },
+                    new string[] { "Automatic", "Keep all write-combined readbacks" },
+                    "Without DXR, Automatic skips large write-combined readbacks for speed. Keep them to compare visual defects. DXR always keeps these readbacks to make its geometry data visible."),
+                new Opt("Lighting", "water", "Water", false, "light",
                     new string[] { "light", "nopatches" },
                     new string[] { "With its light (dark patches can show)", "No dark patches (darker water, faster)" },
                     "The water's see-through light is made tile by tile by two of the game's programs whose translation for NVIDIA cards leaves some tiles black: dark patches around boats, people and floating objects. Leaving them out removes every patch and about 15 ms of the card's work a frame in water scenes, and the water looks darker and bluer (no teal glow). A real fix of the translation would bring the light back without the patches."),
-                new Opt("ambient", "Dark areas", false, "0.8",
-                    new string[] { "0.6", "0.8", "1.0", "1.3", "1.6" },
-                    new string[] { "Darker (0.6)", "As tested (0.8)", "Brighter (1.0)", "Bright (1.3)", "Brightest (1.6)" },
-                    "Ray tracing is off: an estimate stands in for the light that reaches rooms and shadows indirectly. This is the share of that estimate that is used; a higher value lifts dark rooms and shadows."),
-                new Opt("fps", "Frame rate", false, "title",
+                new Opt("Lighting", "ambient", "Dark areas", false, "0.8",
+                    new string[] { "0", "0.6", "0.8", "1.0", "1.3", "1.6" },
+                    new string[] { "Off", "Darker (0.6)", "As tested (0.8)", "Brighter (1.0)", "Bright (1.3)", "Brightest (1.6)" },
+                    "Tones the indirect light estimate for rooms and shadows. A higher value lifts dark areas."),
+                new Opt("Lighting", "reflection_estimate", "Reflection estimate", false, "1",
+                    new string[] { "1", "0" },
+                    new string[] { "On without DXR", "Off" },
+                    "Controls the light estimate used by some screen-space reflections without DXR. Turn it off to compare odd colors in glass or on shiny surfaces."),
+                new Opt("Lighting", "ambient_air", "Air light", false, "1.5",
+                    new string[] { "0", "0.75", "1.0", "1.5", "2.0" },
+                    new string[] { "Title default", "0.75", "1.0", "1.5 (launcher default)", "2.0" },
+                    "Controls the layer's light estimate in the air independently of the estimate on surfaces."),
+                new Opt("Picture", "fps", "Frame rate", false, "title",
                     new string[] { "title", "40", "60" },
                     new string[] { "30 fps (the title's own)", "40 fps (experimental)", "60 fps (up to 60; uneven in busy scenes)" },
                     "The rate the title is told to run at (its own setting is 30; its frame time, its limiter and its simulation step follow, so the game is not faster, only smoother). The layer needs about 26 ms a frame in gameplay on the tested PC, so 40 is near what it reaches and 60 is not reached yet; frames then come as fast as they are made. Frame Generation doubles what is shown. Experimental: with 60 fps and DLSS two runs stopped where the world first loads (\"Failed to allocate upload buffer\", issue #9); at 30 fps one PC did too, with its memory for programs (RAM and page file) nearly used up."),
-                new Opt("profile", "Profile", false, "1",
+                new Opt("System", "profile", "Profile", false, "1",
                     new string[] { "1", "2", "3", "4" },
                     new string[] { "Profile 1 (the saves so far)", "Profile 2", "Profile 3", "Profile 4" },
                     "Separate players on one PC: each profile has its own saves and game settings (a data folder of its own under %LOCALAPPDATA%\victory), and its own name in the game (Player, Player 2, ...). Profile 1 is the folder every earlier version used."),
-                new Opt("priority", "Process priority", true, "normal",
+                new Opt("System", "priority", "Process priority", true, "normal",
                     new string[] { "normal", "above", "high" },
                     new string[] { "Normal", "Above normal", "High" },
                     "The priority Windows gives the game's process. Changes at once. Higher can steady frame times when other programs are busy."),
-                new Opt("build", "Layer build", false, "release",
+                new Opt("System", "pipeline_wait", "Pipeline waits", false, "auto",
+                    new string[] { "auto", "0", "32" },
+                    new string[] { "Automatic", "Background only", "32 ms per frame" },
+                    "Controls waits for ordinary pipelines while they compile. Automatic uses the layer's mode-specific budget. Critical screen passes retain their own budget. Effects may take longer to appear with shorter waits."),
+                new Opt("System", "build", "Layer build", false, "release",
                     new string[] { "release", "diag" },
                     new string[] { "Release", "Diagnostics (slower; F2 saves the frame)" },
                     "Diagnostics: for finding faults. Needs victory-diag.exe beside the launcher (built from the source with the diagnostics feature; not in the release). While playing, F2 saves the frame being drawn, with everything needed to look at it later, under %LOCALAPPDATA%\\foxhound\\captures (several GB each)."),
-                new Opt("log", "Log", false, "full",
+                new Opt("System", "log", "Log", false, "full",
                     new string[] { "full", "warn" },
                     new string[] { "Full (for bug reports)", "Warnings only" },
                     "What a run writes to its log file (about 50 MB an hour when full; the last 8 logs are kept)."),
@@ -573,6 +597,7 @@ namespace Foxhound
             "VICTORY_TEXTURE_BLOCK_MB", "VICTORY_GPU_RO_SKIP", "VICTORY_GPU_RO_GUARD", "VICTORY_QUEUE_SNAPSHOT",
             "VICTORY_KEEP_SHOWN", "VICTORY_AMBIENT_MISS_DEPTH", "VICTORY_PARTLY_CLAMP", "VICTORY_MESH_ONE_DIM", "VICTORY_MARK_KEY", "VICTORY_LAND_THREADS",
             "VICTORY_NATIVE_RT_REFIT", "VICTORY_NATIVE_RT_REFIT_PERIOD", "VICTORY_RAYMISS_KEEP",
+            "VICTORY_DLSS_PRESET", "VICTORY_RENDER_1080P", "VICTORY_TEXTURE_COMPACT", "VICTORY_WC_NO_BACK",
         };
 
         public static bool RayTracing(Store s)
@@ -615,31 +640,33 @@ namespace Foxhound
             Dictionary<string, string> env = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             foreach (string kv in Base) { int eq = kv.IndexOf('='); env[kv.Substring(0, eq)] = kv.Substring(eq + 1); }
             string res = s.Get("resolution", "1440");
-            if (res == "1440") env["VICTORY_NATIVE_1440P"] = "1";
+            if (res == "1440" || res == "1440lite") env["VICTORY_NATIVE_1440P"] = "1";
+            if (res == "1440lite") env["VICTORY_RENDER_1080P"] = "1";
             // A 12 GiB RTX 5070 reported a median 860 MiB free inside largely
             // nonempty heaps. Pack new allocations before trying smaller heaps.
-            if (res == "1440" && card.Nvidia && card.Rtx50 && card.Gb >= 11 && card.Gb <= 12.5)
+            if ((res == "1440" || res == "1440lite") && card.Nvidia && card.Rtx50 && card.Gb >= 11 && card.Gb <= 12.5)
                 env["VICTORY_POOL_PACK"] = "1";
             bool rayTracing = RayTracing(s);
             env["VICTORY_NATIVE_RT"] = rayTracing ? "1" : "0";
             string fg = rayTracing ? "0" : s.Get("framegen", "0");
+            env["VICTORY_AMBIENT_SPECULAR"] = rayTracing ? "0" : s.Get("reflection_estimate", "1");
+            if (rayTracing || s.Get("buffer_readback", "auto") == "full")
+                env["VICTORY_WC_NO_BACK"] = "0";
             if (rayTracing)
             {
                 env["VICTORY_NATIVE_RT_DECODE"] = "1";
                 env["VICTORY_NATIVE_RT_NORMALS"] = "1";
                 env["VICTORY_NATIVE_RT_FACE"] = "decode+plain";
                 env["VICTORY_NATIVE_RT_REFIT"] = s.Get("raytracing", "0") == "refit" ? "1" : "0";
-                env["VICTORY_AMBIENT_SPECULAR"] = "0";
                 env["VICTORY_FRAMEGEN"] = "0";
                 env["VICTORY_FSR_FRAMEGEN"] = "0";
-                // Hardware RT can read geometry written by the GPU later through title memory.
-                env["VICTORY_WC_NO_BACK"] = "0";
             }
             string dlss = s.Get("dlss", "balanced");
             if (dlss != "off" && DlssUsable(s, card))
             {
                 env["VICTORY_DLSS"] = "1";
                 env["VICTORY_DLSS_MODE"] = dlss;
+                env["VICTORY_DLSS_PRESET"] = s.Get("dlss_model", "default");
                 env["VICTORY_STREAMLINE_DIR"] = StreamlineDir(s);
                 if (fg == "1" || fg == "3" || fg == "4")
                 {
@@ -655,7 +682,11 @@ namespace Foxhound
             // (auto was "on demand under 11 GB" until 2026-11-28: on a 6 GB card it left the opening's textures and
             // models missing, ~19,600 waiting; off, as the layer's default, they load)
             if (textures == "ondemand") env["VICTORY_LEVELS_ON_DEMAND"] = "1";
+            if (s.Get("texture_compact", "0") == "1") env["VICTORY_TEXTURE_COMPACT"] = "1";
             env["VICTORY_AMBIENT"] = s.Get("ambient", "0.8");
+            env["VICTORY_AMBIENT_AIR"] = s.Get("ambient_air", "1.5");
+            string wait = s.Get("pipeline_wait", "auto");
+            if (wait == "0" || wait == "32") env["VICTORY_PIPELINE_WAIT_MS"] = wait;
             env["VICTORY_DISPLAY"] = s.Get("display", "fullscreen");
             // Water without its tiled light (the two programs that leave black tiles on NVIDIA).
             if (s.Get("water", "light") == "nopatches") env["VICTORY_LEAVE_OUT"] = env["VICTORY_LEAVE_OUT"] + ",5dc3b25986622949,6f225b641c5b0708";
@@ -1024,6 +1055,7 @@ namespace Foxhound
         readonly Opt[] options;
         readonly Dictionary<string, ComboBox> boxes = new Dictionary<string, ComboBox>();
         readonly Dictionary<string, string> atStart = new Dictionary<string, string>();
+        readonly ComboBox page = new ComboBox();
         bool filling;
         public Label Hint;
         public event Action<Opt> Changed;
@@ -1034,11 +1066,29 @@ namespace Foxhound
             options = Settings.Options(card);
             BackColor = Theme.Back;
             Width = width;
-            int y = 0, labelWidth = 130, tagWidth = menu ? 96 : 0;
+            int labelWidth = 138, tagWidth = menu ? 96 : 0;
+            Label pageLabel = Theme.Label("Settings page", Theme.Body, Theme.Accent);
+            pageLabel.Location = new Point(0, 6);
+            Controls.Add(pageLabel);
+            page.DropDownStyle = ComboBoxStyle.DropDownList;
+            page.FlatStyle = FlatStyle.Flat;
+            page.BackColor = Theme.Panel; page.ForeColor = Theme.Text; page.Font = Theme.Body;
+            page.Location = new Point(labelWidth, 0);
+            page.Width = width - labelWidth;
+            Controls.Add(page);
+
+            Dictionary<string, int> rows = new Dictionary<string, int>();
+            int maxRows = 0;
             foreach (Opt o in options)
             {
+                int count;
+                if (!rows.TryGetValue(o.Page, out count)) page.Items.Add(o.Page);
+                rows[o.Page] = count + 1;
+                maxRows = Math.Max(maxRows, count + 1);
+                int y = 42 + count * 32;
                 Label l = Theme.Label(o.Label, Theme.Body, Theme.Text);
                 l.Location = new Point(0, y + 5);
+                l.Tag = o;
                 Controls.Add(l);
                 ComboBox c = new ComboBox();
                 c.DropDownStyle = ComboBoxStyle.DropDownList;
@@ -1056,18 +1106,33 @@ namespace Foxhound
                 {
                     Label tag = Theme.Label(o.Live ? "at once" : "after restart", Theme.Small, o.Live ? Theme.Good : Theme.Accent);
                     tag.Location = new Point(width - tagWidth, y + 6);
+                    tag.Tag = o;
                     Controls.Add(tag);
                 }
-                y += 32;
             }
+            int hintY = 42 + maxRows * 32 + 4;
             Hint = new Label();
             Hint.Font = Theme.Small; Hint.ForeColor = Theme.Dim; Hint.BackColor = Theme.Back;
-            Hint.Location = new Point(0, y + 4);
-            Hint.Size = new Size(width, 64);
+            Hint.Location = new Point(0, hintY);
+            Hint.Size = new Size(width, 100);
             Controls.Add(Hint);
-            Height = y + 72;
+            Height = hintY + Hint.Height + 6;
+            page.SelectedIndexChanged += delegate { ShowPage(); };
+            page.SelectedIndex = 0;
             Fill();
             foreach (Opt o in options) atStart[o.Key] = store.Get(o.Key, o.Otherwise);
+        }
+
+        void ShowPage()
+        {
+            string selected = page.SelectedItem as string;
+            foreach (Control control in Controls)
+            {
+                Opt o = control.Tag as Opt;
+                if (o != null) control.Visible = o.Page == selected;
+            }
+            foreach (Opt o in options)
+                if (o.Page == selected) { ShowHint(o); break; }
         }
 
         // Selections from the store; lists that cannot apply are greyed.
@@ -1082,7 +1147,11 @@ namespace Foxhound
             }
             bool dlss = Settings.DlssUsable(store, card);
             boxes["dlss"].Enabled = dlss;
-            boxes["framegen"].Enabled = !Settings.RayTracing(store);
+            boxes["dlss_model"].Enabled = dlss && store.Get("dlss", "balanced") != "off";
+            bool rays = Settings.RayTracing(store);
+            boxes["framegen"].Enabled = !rays;
+            boxes["reflection_estimate"].Enabled = !rays;
+            boxes["buffer_readback"].Enabled = !rays;
             boxes["build"].Enabled = Settings.DiagThere();
             filling = false;
         }
@@ -1423,10 +1492,63 @@ namespace Foxhound
         }
     }
 
+    // Read the layer's own timing and DXGI budget from its existing full log.
+    // The game output threads publish strings and the launcher UI reads them.
+    sealed class GameStats
+    {
+        static readonly Regex Ansi = new Regex(@"\x1B\[[\d;]*m", RegexOptions.CultureInvariant);
+        static readonly Regex FrameLine = new Regex(
+            @"([\d.]+) fps, ([\d.]+) ms/frame \(([\d.]+) preparing:.*? ([\d.]+) copying back.*?\((\d+) being made\)",
+            RegexOptions.CultureInvariant);
+        static readonly Regex QueueLine = new Regex(
+            @"nothing of ours queued ([\d.]+) ms .*?([\d.]+) ms of that while the submitting thread was working",
+            RegexOptions.CultureInvariant);
+        static readonly Regex MemoryLine = new Regex(
+            @"local_budget_mib=(\d+) local_use_mib=(\d+).*?available_commit_mib=(?:Some\((\d+)\)|None)",
+            RegexOptions.CultureInvariant);
+
+        volatile string frame, queue, memory;
+
+        public bool Observe(string line)
+        {
+            if (line.IndexOf(" ms/frame (", StringComparison.Ordinal) >= 0)
+            {
+                Match m = FrameLine.Match(line);
+                if (!m.Success) return false;
+                frame = m.Groups[1].Value + " game FPS  |  " + m.Groups[2].Value + " ms per frame  |  " +
+                    m.Groups[3].Value + " ms preparing  |  " + m.Groups[4].Value + " ms readback  |  " +
+                    m.Groups[5].Value + " pipelines pending";
+            }
+            else if (line.IndexOf("nothing of ours queued ", StringComparison.Ordinal) >= 0)
+            {
+                Match m = QueueLine.Match(line);
+                if (!m.Success) return false;
+                queue = "Layer's GPU queue empty " + m.Groups[1].Value + " ms per frame  |  " +
+                    m.Groups[2].Value + " ms during CPU submission";
+            }
+            else if (line.IndexOf("graphics memory snapshot", StringComparison.Ordinal) >= 0)
+            {
+                Match m = MemoryLine.Match(Ansi.Replace(line, ""));
+                if (!m.Success) return false;
+                memory = "Local VRAM " + m.Groups[2].Value + " / " + m.Groups[1].Value + " MiB" +
+                    (m.Groups[3].Success ? "  |  Windows commit headroom " + m.Groups[3].Value + " MiB" : "");
+            }
+            else return false;
+            return true;
+        }
+
+        public string Summary()
+        {
+            string lastFrame = frame;
+            if (lastFrame == null) return "Waiting for frame statistics. Enable Full log to see them here.";
+            return lastFrame + Environment.NewLine + (queue ?? "") + Environment.NewLine + (memory ?? "");
+        }
+    }
+
     class MenuForm : ScaledForm
     {
         readonly OptionsPanel panel;
-        readonly Label waiting;
+        readonly Label waiting, stats;
         public event Action Back, Restart, Quit;
         public event Action<Opt> Changed;
 
@@ -1444,14 +1566,19 @@ namespace Foxhound
             head.Location = new Point(28, 20);
             Label note = Theme.Label("F1 or Esc: back to the game. The game keeps running behind this menu.", Theme.Small, Theme.Dim);
             note.Location = new Point(30, 58);
+            stats = new Label();
+            stats.Font = Theme.Small; stats.ForeColor = Theme.Text; stats.BackColor = Theme.Panel;
+            stats.Location = new Point(28, 82); stats.Size = new Size(624, 60);
+            stats.Padding = new Padding(8, 5, 8, 5);
+            const int panelY = 152;
             panel = new OptionsPanel(store, card, true, 624);
-            panel.Location = new Point(28, 88);
+            panel.Location = new Point(28, panelY);
             panel.Changed += delegate(Opt o) { Count(); if (Changed != null) Changed(o); };
             waiting = Theme.Label("", Theme.Small, Theme.Accent);
-            waiting.Location = new Point(30, 88 + panel.Height + 2);
+            waiting.Location = new Point(30, panelY + panel.Height + 2);
             Label other = Theme.Label("Game folder, Streamline folder and further switches: in the launcher window, after quitting.", Theme.Small, Theme.Dim);
-            other.Location = new Point(30, 88 + panel.Height + 22);
-            int by = 88 + panel.Height + 52;
+            other.Location = new Point(30, panelY + panel.Height + 22);
+            int by = panelY + panel.Height + 52;
             Button back = Theme.Button("Back to the game", true);
             back.Location = new Point(28, by); back.Width = 160;
             Button keys = Theme.Button("Controls", false);
@@ -1470,7 +1597,7 @@ namespace Foxhound
             {
                 if (Ask("Quit the game?\n\nProgress since the title's last save is lost.") && Quit != null) Quit();
             };
-            Controls.AddRange(new Control[] { head, note, panel, waiting, other, back, keys, restart, quit });
+            Controls.AddRange(new Control[] { head, note, stats, panel, waiting, other, back, keys, restart, quit });
             ClientSize = new Size(680, by + 34 + 26);
             KeyDown += delegate(object sender, KeyEventArgs e) { if ((e.KeyCode == Keys.Escape || e.KeyCode == Keys.F1) && Back != null) Back(); };
             Paint += delegate(object sender, PaintEventArgs e)
@@ -1492,10 +1619,12 @@ namespace Foxhound
         }
 
         public void Refill() { panel.Fill(); Count(); }
+        public void ShowStats(string summary) { if (stats.Text != summary) stats.Text = summary; }
     }
 
     class MainForm : ScaledForm
     {
+        GameStats stats = new GameStats();
         readonly Store store = Store.Load();
         readonly Card card = Card.Detect();
         readonly string here = Path.GetDirectoryName(Application.ExecutablePath);
@@ -1575,19 +1704,22 @@ namespace Foxhound
             status.Location = new Point(x, y); status.Size = new Size(w, 34);
             y += 38;
             Button play = Theme.Button("Play", true);
-            play.Location = new Point(x, y); play.Size = new Size(200, 40);
+            play.Location = new Point(x, y); play.Size = new Size(110, 40);
+            Button prepare = Theme.Button("Prepare cache", false);
+            prepare.Location = new Point(x + 116, y + 3); prepare.Width = 122;
+            prepare.Click += delegate { Play(true); };
             Button keys = Theme.Button("Controls", false);
-            keys.Location = new Point(x + 212, y + 3); keys.Width = 104;
+            keys.Location = new Point(x + 244, y + 3); keys.Width = 76;
             keys.Click += delegate { using (ControlsForm f = new ControlsForm(false)) f.ShowDialog(this); };
             play.Click += delegate { Play(); };
             Button shortcut = Theme.Button("Desktop shortcut", false);
-            shortcut.Location = new Point(x + 324, y + 3); shortcut.Width = 128;
+            shortcut.Location = new Point(x + 326, y + 3); shortcut.Width = 124;
             shortcut.Click += delegate { status.Text = MakeShortcut() ? "A shortcut to this launcher is on the desktop." : "The shortcut could not be made."; };
             Button logs = Theme.Button("Logs", false);
-            logs.Location = new Point(x + 460, y + 3); logs.Width = 64;
+            logs.Location = new Point(x + 456, y + 3); logs.Width = 62;
             logs.Click += delegate { Directory.CreateDirectory(Store.LogDir); Process.Start("explorer.exe", "\"" + Store.LogDir + "\""); };
             Button quit = Theme.Button("Close", false);
-            quit.Location = new Point(x + 532, y + 3); quit.Width = 68;
+            quit.Location = new Point(x + 524, y + 3); quit.Width = 76;
             quit.Click += delegate { Close(); };
             // Looks at the card, the monitor, the RAM and the processor, and sets the lists (after asking).
             Button recommend = Theme.Button("Recommended settings", false);
@@ -1597,7 +1729,7 @@ namespace Foxhound
             {
                 if (Recommended.Ask(this, store, card, false)) { panel.Fill(); status.Text = "The recommended settings are set."; }
             };
-            Controls.AddRange(new Control[] { head, sub, recommend, panel, extraLabel, extraBox, status, play, keys, shortcut, logs, quit });
+            Controls.AddRange(new Control[] { head, sub, recommend, panel, extraLabel, extraBox, status, play, prepare, keys, shortcut, logs, quit });
             ClientSize = new Size(w + 2 * x, y + 62);
             AcceptButton = play;
             watch.Interval = 40;
@@ -1778,7 +1910,9 @@ namespace Foxhound
 
         // ---- preparing and starting ----
 
-        void Play()
+        void Play() { Play(prepareOnly); }
+
+        void Play(bool onlyPrepare)
         {
             if (game != null || loading != null) return;
             store.Set("extra", extraBox.Text.Replace("\r", ""));
@@ -1803,7 +1937,7 @@ namespace Foxhound
             loading.Cancelled += delegate { cancelled = true; EndProcess(tool); EndProcess(game); };
             loading.Show();
             Hide();
-            Thread t = new Thread(delegate() { Prepare(exe, console, env, fetchD3d12); });
+            Thread t = new Thread(delegate() { Prepare(exe, console, env, fetchD3d12, onlyPrepare); });
             t.IsBackground = true;
             t.Start();
         }
@@ -1820,7 +1954,7 @@ namespace Foxhound
         }
 
         // (Worker thread.) Shaders, pipelines, then the title.
-        void Prepare(string exe, string console, Dictionary<string, string> env, bool fetchD3d12)
+        void Prepare(string exe, string console, Dictionary<string, string> env, bool fetchD3d12, bool onlyPrepare)
         {
             try
             {
@@ -1875,8 +2009,8 @@ namespace Foxhound
                 began = DateTime.Now;
                 Stage("Compiling pipelines", "Pipelines used by earlier runs. The first run from a new folder, build or driver can take longer.", -1, 0);
                 int known = -1;
-                Ui(delegate { if (loading != null) loading.CanSkip(true); });
-                RunTool("warm --used", toolEnv, prepLog, delegate(string line)
+                if (!onlyPrepare) Ui(delegate { if (loading != null) loading.CanSkip(true); });
+                int warmCode = RunTool("warm --used", toolEnv, prepLog, delegate(string line)
                 {
                     Match k = Regex.Match(line, @"^(\d+) pipelines known");
                     if (k.Success) known = int.Parse(k.Groups[1].Value);
@@ -1886,14 +2020,20 @@ namespace Foxhound
                     double spent = (DateTime.Now - began).TotalSeconds;
                     double left = done > 0 ? spent * (all - done) / done : 0;
                     string rest = left >= 90 ? string.Format("about {0:0} minutes left", left / 60) : string.Format("about {0:0} s left", left);
-                    string slow = left >= 600 ? " The graphics driver is compiling them anew (after an update, or the first time from this folder). Skip starts the game now; they are then compiled as scenes need them, with a slow picture at first." : "";
+                    string slow = left >= 600 ? " The graphics driver is compiling them anew (after an update, or the first time from this folder)." : "";
+                    if (left >= 600 && !onlyPrepare) slow += " Skip starts the game now; they are then compiled as scenes need them, with a slow picture at first.";
                     Stage("Compiling pipelines", string.Format("{0:N0} of {1:N0}, {2}.", done, all, rest) + slow, done, all);
                 });
                 Ui(delegate { if (loading != null) loading.CanSkip(false); });
                 if (cancelled) { Ui(delegate { BackToLauncher("Cancelled."); }); return; }
-                if (prepareOnly)
+                if (onlyPrepare)
                 {
-                    Ui(delegate { if (loading != null) { loading.Close(); loading = null; } Application.Exit(); });
+                    Ui(delegate
+                    {
+                        if (warmCode != 0) BackToLauncher("Pipeline preparation failed. See prepare.log under Logs.");
+                        else if (prepareOnly) { if (loading != null) { loading.Close(); loading = null; } Application.Exit(); }
+                        else BackToLauncher(known == 0 ? "Shaders prepared. Pipelines will be recorded as you play." : "Shader cache and known pipelines prepared.");
+                    });
                     return;
                 }
                 Stage("Starting the title", known == 0
@@ -1985,6 +2125,8 @@ namespace Foxhound
                 log.WriteLine("# " + Application.ProductName + " launcher " + Application.ProductVersion + "; card: " + card.Name + string.Format(" {0:0.#} GB", card.Gb) + "; console=" + console + "; display=" + store.Get("display", "fullscreen") + "; switches: " + string.Join(" ", parts.ToArray()));
                 Process p2 = new Process();
                 p2.StartInfo = Info(Victory, "run \"" + exe + "\" --console " + console + " --execute", here, env);
+                GameStats live = new GameStats();
+                stats = live;
                 StreamWriter w = log;
                 DataReceivedEventHandler on = delegate(object sender, DataReceivedEventArgs e)
                 {
@@ -1994,6 +2136,8 @@ namespace Foxhound
                         string key = e.Data.Substring(12).Trim();
                         Ui(delegate { GameKey(key); });
                     }
+                    else if (live.Observe(e.Data))
+                        Ui(delegate { if (game == p2 && menu != null && menu.Visible) menu.ShowStats(live.Summary()); });
                     lock (w) { try { w.WriteLine(e.Data); } catch (ObjectDisposedException) { } }
                 };
                 p2.OutputDataReceived += on;
@@ -2117,6 +2261,7 @@ namespace Foxhound
                 menu.Quit += delegate { quitting = true; EndGame(); };
             }
             menu.Refill();
+            menu.ShowStats(stats.Summary());
             PlaceMenu();
             menu.Show();
             menu.Activate();

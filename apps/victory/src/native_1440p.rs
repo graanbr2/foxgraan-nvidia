@@ -23,7 +23,7 @@ fn same(bytes: &[u8], hash: &str) -> bool {
     blake3::hash(bytes).to_hex().as_str() == hash
 }
 
-pub(super) const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+pub(super) const RETAIL_BUILD: &str = victory_game::RETAIL_1_0_2_1.blake3;
 pub(super) const WIDTH: u32 = 2560;
 pub(super) const HEIGHT: u32 = 1440;
 const SDR_MODE: u32 = 0x0615_c100;

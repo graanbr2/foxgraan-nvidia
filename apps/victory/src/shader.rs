@@ -43,13 +43,33 @@ pub(crate) fn sources(data: &[u8]) -> Vec<Source<'_>> {
         out.extend(sgd5::records(data).map(Source::Packed));
     }
     let raw = memchr::memmem::find_iter(data, b"DXBC")
-        .filter(|&offset| Container::parse(&data[offset..]).is_ok())
-        .map(|offset| Source::Raw {
-            offset,
-            data: &data[offset..],
+        .filter_map(|offset| {
+            let raw = &data[offset..];
+            Container::parse(raw).ok()?;
+            // DXBC stores the container length at 0x18. The parser just
+            // checked it against raw. The following bytes belong to the file.
+            let len = u32::from_le_bytes(raw[0x18..0x1c].try_into().ok()?) as usize;
+            Some(Source::Raw {
+                offset,
+                data: &raw[..len],
+            })
         });
     out.extend(raw);
     out
+}
+
+#[test]
+fn a_raw_shader_hash_excludes_the_rest_of_its_file() {
+    let mut shader = [0u8; 32];
+    shader[..4].copy_from_slice(b"DXBC");
+    shader[0x18..0x1c].copy_from_slice(&32u32.to_le_bytes());
+    let mut file = b"prefix".to_vec();
+    file.extend(shader);
+    file.extend(b"other file contents");
+    let found = sources(&file);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].bytes().unwrap().as_ref(), shader.as_slice());
+    assert_eq!(blake3::hash(&found[0].bytes().unwrap()), blake3::hash(&shader));
 }
 
 #[derive(Default)]
